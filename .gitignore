@@ -1,0 +1,16 @@
+
+build/
+**/build/
+Builds/
+.vs/
+x64/
+Debug/
+Release/
+*.obj
+*.pch
+*.ilk
+*.pdb
+*.ipch
+*.sdf
+*.bak
+node_modules/
