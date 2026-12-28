@@ -28,7 +28,7 @@ private:
 class YmStudioPanel : public juce::Component, private juce::Timer
 {
 public:
-    static constexpr int TOTAL_HEIGHT = 192;
+    static constexpr int TOTAL_HEIGHT = 160;
     std::function<void()> onPresetApplied;
 
     YmStudioPanel();
@@ -98,7 +98,7 @@ public:
 private:
     static constexpr int WIDTH = 1040;
     static constexpr int YM_PANEL_H = YmStudioPanel::TOTAL_HEIGHT;
-    static constexpr int HEIGHT = 351 + YM_PANEL_H + 16;
+    static constexpr int HEIGHT = 16 + 114 + 14 + YM_PANEL_H + 18;
     static constexpr int PRESET_LIST_X = 40;
     static constexpr int OUTPUT_LIST_X = 530;
     static constexpr int LIST_Y = 32;

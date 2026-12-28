@@ -148,7 +148,8 @@ YmStudioPanel::YmStudioPanel()
         auto* btn = new juce::TextButton(juce::String(ym_ui::kPresets[i].name));
         btn->setMouseCursor(juce::MouseCursor::PointingHandCursor);
         btn->onClick = [this, i]() { applyPreset(i); };
-        addAndMakeVisible(btn);
+        btn->setVisible(false);
+        addChildComponent(btn);
         presetBtns_.add(btn);
     }
 
@@ -500,15 +501,15 @@ void YmStudioPanel::paint(juce::Graphics& g)
 {
     // Left Card
     g.setColour(ym_ui::cardBg());
-    g.fillRoundedRectangle(0.0f, 38.0f, 438.0f, 150.0f, 8.0f);
+    g.fillRoundedRectangle(0.0f, 4.0f, 438.0f, 150.0f, 8.0f);
     g.setColour(ym_ui::cardLine());
-    g.drawRoundedRectangle(0.5f, 38.5f, 437.0f, 149.0f, 8.0f, 1.0f);
+    g.drawRoundedRectangle(0.5f, 4.5f, 437.0f, 149.0f, 8.0f, 1.0f);
 
     // Right Card
     g.setColour(ym_ui::cardBg());
-    g.fillRoundedRectangle(452.0f, 38.0f, 508.0f, 150.0f, 8.0f);
+    g.fillRoundedRectangle(452.0f, 4.0f, 508.0f, 150.0f, 8.0f);
     g.setColour(ym_ui::cardLine());
-    g.drawRoundedRectangle(452.5f, 38.5f, 507.0f, 149.0f, 8.0f, 1.0f);
+    g.drawRoundedRectangle(452.5f, 4.5f, 507.0f, 149.0f, 8.0f, 1.0f);
 }
 
 void YmStudioPanel::resized()
@@ -524,42 +525,46 @@ void YmStudioPanel::resized()
     }
 
     // Left Card
-    lrTitle_.setBounds(14, 46, 360, 18);
-    swapBtn_.setBounds(14, 68, 410, 30);
-    balLabel_.setBounds(14, 104, 220, 16);
-    balValue_.setBounds(264, 104, 160, 16);
-    balSlider_.setBounds(8, 120, 422, 24);
-    testLeftBtn_.setBounds(14, 150, 150, 26);
-    testCenterBtn_.setBounds(172, 150, 94, 26);
-    testRightBtn_.setBounds(274, 150, 150, 26);
+    lrTitle_.setBounds(14, 14, 360, 18);
+    swapBtn_.setBounds(14, 36, 410, 30);
+    balLabel_.setBounds(14, 72, 220, 16);
+    balValue_.setBounds(264, 72, 160, 16);
+    balSlider_.setBounds(8, 88, 422, 24);
+    testLeftBtn_.setBounds(14, 118, 150, 26);
+    testCenterBtn_.setBounds(172, 118, 94, 26);
+    testRightBtn_.setBounds(274, 118, 150, 26);
 
     // Right Card (offset x=452)
     const int rx = 452;
-    spTitle_.setBounds(rx + 14, 46, 228, 22);
-    spAngleInfo_.setBounds(rx + 236, 48, 114, 18);
-    spToggleBtn_.setBounds(rx + 358, 44, 136, 26);
+    spTitle_.setBounds(rx + 14, 14, 228, 22);
+    spAngleInfo_.setBounds(rx + 236, 16, 114, 18);
+    spToggleBtn_.setBounds(rx + 358, 12, 136, 26);
 
-    radar_.setBounds(rx + 14, 76, 104, 104);
+    radar_.setBounds(rx + 14, 42, 104, 104);
 
-    autoOrbitBtn_.setBounds(rx + 132, 76, 116, 24);
-    fixedAngleBtn_.setBounds(rx + 256, 76, 116, 24);
+    autoOrbitBtn_.setBounds(rx + 132, 42, 116, 24);
+    fixedAngleBtn_.setBounds(rx + 256, 42, 116, 24);
 
-    spParamLabel_.setBounds(rx + 132, 106, 220, 16);
-    spParamValue_.setBounds(rx + 362, 106, 130, 16);
-    spParamSlider_.setBounds(rx + 126, 120, 372, 22);
+    spParamLabel_.setBounds(rx + 132, 72, 220, 16);
+    spParamValue_.setBounds(rx + 362, 72, 130, 16);
+    spParamSlider_.setBounds(rx + 126, 86, 372, 22);
 
-    roomLabel_.setBounds(rx + 132, 145, 220, 16);
-    roomValue_.setBounds(rx + 362, 145, 130, 16);
-    roomSlider_.setBounds(rx + 126, 159, 372, 22);
+    roomLabel_.setBounds(rx + 132, 111, 220, 16);
+    roomValue_.setBounds(rx + 362, 111, 130, 16);
+    roomSlider_.setBounds(rx + 126, 125, 372, 22);
 }
 
 //==============================================================================
 FxProView::FxProView() : tool_tip_(this)
 {
-    addAndMakeVisible(audio_controls_);
+    addChildComponent(audio_controls_);
     addAndMakeVisible(equalizer_);
     addChildComponent(visualizer_);
     addAndMakeVisible(ym_panel_);
+    preset_list_.setVisible(false);
+    endpoint_list_.setVisible(false);
+    audio_controls_.setVisible(false);
+    visualizer_.setVisible(false);
 
     ym_panel_.onPresetApplied = [this]()
     {
@@ -603,7 +608,7 @@ void FxProView::update()
 
     visualizer_.setVisible(false);
     visualizer_.pause();
-    setSize(WIDTH, HEIGHT + 20);
+    setSize(WIDTH, HEIGHT);
     resized();
     equalizer_.showValues(true);
     audio_controls_.showValues(true);
@@ -616,24 +621,13 @@ void FxProView::setLookAndFeel()
 
 void FxProView::resized()
 {
-    auto component_bounds = juce::Rectangle<int>(PRESET_LIST_X, LIST_Y, LIST_WIDTH, LIST_HEIGHT);
-    preset_list_.setBounds(component_bounds);
+    preset_list_.setVisible(false);
+    endpoint_list_.setVisible(false);
+    audio_controls_.setVisible(false);
+    visualizer_.setVisible(false);
 
-    component_bounds = juce::Rectangle<int>(OUTPUT_LIST_X, LIST_Y, LIST_WIDTH, LIST_HEIGHT);
-    endpoint_list_.setBounds(component_bounds);
-
-    auto visualizer_offset = 0;
-    if (visualizer_.isVisible())
-    {
-        visualizer_.setBounds(40, preset_list_.getBottom() + 20, visualizer_.getWidth(), visualizer_.getHeight());
-        visualizer_offset = visualizer_.getHeight() + 20;
-    }
-
-    audio_controls_.setBounds(audio_controls_.getBounds().withX(AUDIO_X).withY(AUDIO_Y + visualizer_offset));
-    equalizer_.setBounds(equalizer_.getBounds().withX(audio_controls_.getRight() + 16).withY(AUDIO_Y + visualizer_offset));
-
-    int panelY = juce::jmax(audio_controls_.getBottom(), equalizer_.getBottom()) + 12;
-    ym_panel_.setBounds(40, panelY, 960, YM_PANEL_H - 2);
+    equalizer_.setBounds(40, 16, 960, 114);
+    ym_panel_.setBounds(40, equalizer_.getBottom() + 14, 960, YM_PANEL_H);
 }
 
 void FxProView::paint(Graphics& g)
@@ -649,9 +643,9 @@ void FxProView::paint(Graphics& g)
     g.setFillType(FillType(theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::windowBackground)));
     g.fillAll();
 
-    float cardH = static_cast<float>(ym_panel_.getBottom() > 0 ? (ym_panel_.getBottom() - 4) : (347 + visualizer_offset + YM_PANEL_H));
+    float cardH = static_cast<float>(ym_panel_.getBottom() > 0 ? (ym_panel_.getBottom() + 4) : HEIGHT - 16);
     g.setFillType(FillType(Colour(FXCOLOR(PanelBackground)).withAlpha(0.2f)));
-    g.fillRoundedRectangle(20.0f, 16.0f, 1000.0f, cardH, 8.0f);
+    g.fillRoundedRectangle(20.0f, 6.0f, 1000.0f, cardH - 6.0f, 10.0f);
 
     auto enable_controls = FxModel::getModel().getPowerState();
 

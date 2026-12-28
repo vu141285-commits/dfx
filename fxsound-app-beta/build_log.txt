@@ -1,0 +1,240 @@
+MSBuild version 18.13.2-1.26607.2+b9476667e for .NET Framework
+
+  DfxDsp.cpp
+  AudioPassthru.cpp
+  DfxDspEq.cpp
+  AudioPassthruPrivate.cpp
+  DfxDspPreset.cpp
+  FileDate.cpp
+  DfxDspPrivate.cpp
+  FileGeneral.cpp
+  fileWin32Handle.cpp
+  DfxDspRegistry.cpp
+  Mry.cpp
+  ComsftwrCPP.cpp
+  MthBuffer.cpp
+  Com.cpp
+  Mthcrypt.cpp
+  Comeprom.cpp
+  Mthfreq.cpp
+  Comget.cpp
+  MthLinearRegression.cpp
+  ComMem.cpp
+  MthRand.cpp
+  Compass.cpp
+  MthRegion.cpp
+  Comread.cpp
+  MthStat.cpp
+  Comwave.cpp
+  MthTrig.cpp
+  Comwrite.cpp
+  MthUtil.cpp
+  dfxpComm.cpp
+  MthWarp.cpp
+  dfxpEq.cpp
+  operatingSystem.cpp
+  dfxpGet.cpp
+  operatingSystemMouse.cpp
+  dfxpInit.cpp
+  operatingSystemSounds.cpp
+  dfxpProcess.cpp
+  pstr.cpp
+  dfxpProcessClear.cpp
+  Generating Code...
+  Generating Code...
+  Compiling...
+  dfxpProcessInt.cpp
+  Compiling...
+  pstrArray.cpp
+  dfxpProcessReal.cpp
+  pstrArraySort.cpp
+  dfxpQnt.cpp
+  pstrCompare.cpp
+  dfxpQuit.cpp
+  pstrExtension.cpp
+  dfxpRegistryStandard.cpp
+  pstrHidden.cpp
+  pstrTimeDisplay.cpp
+  dfxpSession.cpp
+  pstrURL.cpp
+  dfxpSet.cpp
+  dfxpSpectrum.cpp
+  pstrUserLibraryFilename.cpp
+  dfxpUniversal.cpp
+  pstrWide.cpp
+  dfxSharedUtil.cpp
+  pstrXML.cpp
+  BinauralSynGet.cpp
+  Ptime.cpp
+  BinauralSynInit.cpp
+  regRecursiveDelete.cpp
+  BinauralSynProcess.cpp
+  regWithKeyname.cpp
+  BinauralSynSet.cpp
+  regWithoutKeyname.cpp
+  GraphicEqGet.cpp
+  Slout.cpp
+  GraphicEqInit.cpp
+  sndDevicesDeviceCallbacks.cpp
+  GraphicEqInitBands.cpp
+  GraphicEqInitSections.cpp
+  sndDevicesDoCapture.cpp
+  GraphicEqProcess.cpp
+  GraphicEqSet.cpp
+  sndDevicesDoPlayback.cpp
+  Generating Code...
+  sndDevicesGet.cpp
+  sndDevicesImplementDeviceRules.cpp
+  Compiling...
+  spectrumGet.cpp
+  spectrumInit.cpp
+  Generating Code...
+  spectrumMessageValues.cpp
+  spectrumProcess.cpp
+  Compiling...
+  sndDevicesInit.cpp
+  spectrumReset.cpp
+  sndDevicesReg.cpp
+  spectrumSet.cpp
+  sndDevicesReInit.cpp
+  SurroundSynInit.cpp
+  SurroundSynProcess.cpp
+  sndDevicesSet.cpp
+  Fil12But.cpp
+  sndDevicesSetupDevices.cpp
+  FiltbiqdSos.cpp
+  FiltCalcBiqd.cpp
+  sndDevicesVolCallbacks.cpp
+  FiltCalcFilterResponse.cpp
+  sndDevices_GetAll.cpp
+  Filtpoly.cpp
+  FiltRun.cpp
+  sndDevices_Utils.cpp
+  Prelst.cpp
+  Generating Code...
+  Pwav.cpp
+  PwavConvert.cpp
+  PwavIO.cpp
+  audiopassthru.vcxproj -> C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\lib\Release-x64\audiopassthru.lib
+  PwavUtil.cpp
+  Qnt.cpp
+  Generating Code...
+  Compiling...
+  Qnt2But.cpp
+  QntitoBoostCut.cpp
+  Qntitol.cpp
+  Qntitor.cpp
+  Qntitor2.cpp
+  Qntrtoi.cpp
+  Qntrtol.cpp
+  Qntrtor.cpp
+  realSampleForceLegalValues.cpp
+  Sos.cpp
+  SosGet.cpp
+  SosProcess.cpp
+  SosSet.cpp
+  Vals.cpp
+  Valscfg.cpp
+  Valsfile.cpp
+  Valsget.cpp
+  Valsset.cpp
+  Valswarp.cpp
+  Generating Code...
+  Comsftwr.c
+  Auralp32.c
+  Auralp.c
+  dly8p32.c
+  Dly8p.c
+  Lex16.c
+  Lex32.c
+  Maxi16.c
+  Maxi32.c
+  peq8p32.c
+  peq8p.c
+  Wide16.c
+  Wide32.c
+  Generating Code...
+  Play16.c
+  Play32.c
+  Generating Code...
+  DfxDsp.vcxproj -> C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\lib\Release-x64\DfxDsp.lib
+  FxDrawable.cpp
+  FxAudioControls.cpp
+  FxOutputPreference.cpp
+  FxAudioSlider.cpp
+  FxBalanceSlider.cpp
+  FxPresetNameEditor.cpp
+  FxHotkeyLabel.cpp
+  FxLanguage.cpp
+  FxVisualizer.cpp
+  FxEqualizer.cpp
+  FxNotification.cpp
+  FxHyperlink.cpp
+  FxComboBox.cpp
+  FxPowerButton.cpp
+  FxSystemTrayView.cpp
+  FxView.cpp
+  FxLiteView.cpp
+  FxProView.cpp
+  FxPresetImportDialog.cpp
+  FxPresetExportDialog.cpp
+  FxSettingsDialog.cpp
+  FxTheme.cpp
+  FxMessage.cpp
+  FxMainWindow.cpp
+  FxWindow.cpp
+  FxController.cpp
+  FxModel.cpp
+  SysInfo.cpp
+  DeviceConfig.cpp
+  Settings.cpp
+  Main.cpp
+  BinaryData.cpp
+  include_juce_core_CompilationTime.cpp
+  include_juce_cryptography.cpp
+  include_juce_data_structures.cpp
+  include_juce_events.cpp
+  include_juce_gui_basics_2.cpp
+  include_juce_gui_basics_3.cpp
+  include_juce_gui_basics_4.cpp
+  include_juce_gui_basics_5.cpp
+  include_juce_gui_extra.cpp
+  include_juce_opengl.cpp
+C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Source\GUI\FxLanguage.cpp(169,25): warning C4996: 'juce::Font::Font': Use the constructor that takes a FontOptions argument [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Source\GUI\FxSystemTrayView.cpp(160,28): warning C4996: 'juce::Displays::Display::userArea': Use userBounds [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Source\GUI\FxEqualizer.cpp(8,25): warning C4505: 'ym_eq_led::colTop': unreferenced function with internal linkage has been removed [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Source\GUI\FxEqualizer.cpp(18,25): warning C4505: 'ym_eq_led::colBot': unreferenced function with internal linkage has been removed [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Source\GUI\FxEqualizer.cpp(28,25): warning C4505: 'ym_eq_led::colPeak': unreferenced function with internal linkage has been removed [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+  include_juce_core.cpp
+  include_juce_graphics.cpp
+  include_juce_graphics_Harfbuzz.cpp
+  include_juce_gui_basics.cpp
+  include_juce_core_zlib.c
+  include_juce_graphics_libjpg_1.c
+  include_juce_graphics_libjpg_2.c
+  include_juce_graphics_libjpg_3.c
+  include_juce_graphics_libpng.c
+  include_juce_graphics_libwebp_dec.c
+  include_juce_graphics_libwebp_dsp_dec.c
+  include_juce_graphics_libwebp_dsp_dec_avx2.c
+  include_juce_graphics_libwebp_dsp_dec_sse41.c
+  include_juce_graphics_libwebp_dsp_enc.c
+  include_juce_graphics_libwebp_dsp_enc_avx2.c
+  include_juce_graphics_libwebp_dsp_enc_sse41.c
+  include_juce_graphics_libwebp_enc.c
+  include_juce_graphics_libwebp_sharpyuv.c
+  include_juce_graphics_libwebp_utils.c
+  include_juce_graphics_lunasvg.c
+  include_juce_graphics_Sheenbidi.c
+     Creating library C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\x64\Release\App\FxSound.lib and object C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\x64\Release\App\FxSound.exp
+  Generating code
+  Finished generating code
+  FxSound_App.vcxproj -> C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\x64\Release\App\FxSound.exe
+  The system cannot find the path specified.
+          0 file(s) copied.
+  The system cannot find the path specified.
+          0 file(s) copied.
+C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Microsoft\VC\v180\Microsoft.CppCommon.targets(166,5): error MSB3073: The command "copy C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\x64\Release\App\FxSound.exe ..\..\bin\x64\ /y [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Microsoft\VC\v180\Microsoft.CppCommon.targets(166,5): error MSB3073: copy C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\x64\Release\App\FxSound.pdb ..\..\bin\x64\ /y [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Microsoft\VC\v180\Microsoft.CppCommon.targets(166,5): error MSB3073:  [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]
+C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Microsoft\VC\v180\Microsoft.CppCommon.targets(166,5): error MSB3073: :VCEnd" exited with code 1. [C:\Users\Administrator\Downloads\dfx\fxsound-app-beta\fxsound\Project\FxSound_App.vcxproj]

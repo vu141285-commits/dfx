@@ -1,0 +1,1993 @@
+
+
+===== fxsound\Source\GUI\FxProView.h =====
+#pragma once
+
+#include <JuceHeader.h>
+#include <functional>
+#include <cmath>
+#include "FxView.h"
+#include "FxAudioControls.h"
+#include "FxEqualizer.h"
+#include "FxVisualizer.h"
+
+class YmRadarDial : public juce::Component
+{
+public:
+    std::function<void(float)> onAngleDragged;
+    float angleDeg = 0.0f;
+    bool enabled3d = false;
+    bool autoOrbit = true;
+
+    YmRadarDial();
+    void paint(juce::Graphics& g) override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+
+private:
+    void updateAngleFromPoint(juce::Point<float> p);
+};
+
+class YmStudioPanel : public juce::Component, private juce::Timer
+{
+public:
+    static constexpr int TOTAL_HEIGHT = 192;
+    std::function<void()> onPresetApplied;
+
+    YmStudioPanel();
+    ~YmStudioPanel() override;
+
+    void paint(juce::Graphics& g) override;
+    void resized() override;
+    void syncFromIni();
+
+private:
+    bool swapLr_ = false;
+    float balance_ = 0.0f;
+    bool spatialEnabled_ = false;
+    bool autoOrbit_ = true;
+    float orbitSpeed_ = 0.14f;
+    float manualAngle_ = 0.0f;
+    float roomWidth_ = 1.25f;
+    double animPhaseRad_ = 0.0;
+    int activePreset_ = -1;
+
+    juce::OwnedArray<juce::TextButton> presetBtns_;
+
+    juce::Label lrTitle_;
+    juce::TextButton swapBtn_;
+    juce::Label balLabel_;
+    juce::Label balValue_;
+    juce::Slider balSlider_;
+    juce::TextButton testLeftBtn_;
+    juce::TextButton testCenterBtn_;
+    juce::TextButton testRightBtn_;
+
+    juce::Label spTitle_;
+    juce::Label spAngleInfo_;
+    juce::TextButton spToggleBtn_;
+    YmRadarDial radar_;
+    juce::TextButton autoOrbitBtn_;
+    juce::TextButton fixedAngleBtn_;
+    juce::Label spParamLabel_;
+    juce::Label spParamValue_;
+    juce::Slider spParamSlider_;
+    juce::Label roomLabel_;
+    juce::Label roomValue_;
+    juce::Slider roomSlider_;
+
+    static juce::File getIniFile();
+    void loadIni();
+    void writeIni();
+    void syncUi();
+    void updateTimerState();
+    void applyPreset(int idx);
+    void timerCallback() override;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(YmStudioPanel)
+};
+
+class FxProView : public FxView
+{
+public:
+    FxProView();
+    ~FxProView() = default;
+
+    void startVisualizer();
+    void pauseVisualizer();
+    void update();
+    void setLookAndFeel();
+
+private:
+    static constexpr int WIDTH = 1040;
+    static constexpr int YM_PANEL_H = YmStudioPanel::TOTAL_HEIGHT;
+    static constexpr int HEIGHT = 351 + YM_PANEL_H + 16;
+    static constexpr int PRESET_LIST_X = 40;
+    static constexpr int OUTPUT_LIST_X = 530;
+    static constexpr int LIST_Y = 32;
+    static constexpr int AUDIO_X = 40;
+    static constexpr int AUDIO_Y = 88;
+    static constexpr int LIST_WIDTH = 470;
+    static constexpr int LIST_HEIGHT = 40;
+
+    void resized() override;
+    void paint(Graphics& g) override;
+    void comboBoxChanged(ComboBox* combobox) override;
+    void modelChanged(FxModel::Event model_event) override;
+    void mouseEnter(const MouseEvent& mouse_event) override;
+    void mouseExit(const MouseEvent& mouse_event) override;
+
+    FxAudioControls audio_controls_;
+    FxEqualizer equalizer_;
+    TooltipWindow tool_tip_;
+    FxVisualizer visualizer_;
+    YmStudioPanel ym_panel_;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FxProView)
+};
+
+===== fxsound\Source\GUI\FxProView.cpp =====
+#include <JuceHeader.h>
+#include "FxProView.h"
+#include "FxController.h"
+#include "FxTheme.h"
+
+namespace ym_ui
+{
+    struct PresetDef
+    {
+        const wchar_t* name;
+        float bands[10];
+        float fx[5]; // clarity, ambience, surround, dynamic, bass
+    };
+
+    static const PresetDef kPresets[] = {
+        { L"Nghe nh\u1ea1c hay",      {  3.0f, 2.5f, 1.0f,-1.0f,-1.0f, 0.0f, 1.5f, 2.5f, 3.0f, 2.0f }, { 4.0f, 3.0f, 3.5f, 2.0f, 3.0f } },
+        { L"Bolero / Tr\u1eef t\u00ecnh", {  1.5f, 1.0f, 0.5f,-0.5f, 0.5f, 2.0f, 2.5f, 1.5f, 1.5f, 1.0f }, { 5.0f, 4.0f, 3.0f, 1.5f, 1.5f } },
+        { L"Remix / EDM",             {  5.0f, 4.5f, 2.0f,-1.5f,-1.5f, 0.0f, 1.0f, 2.5f, 3.5f, 3.0f }, { 4.0f, 2.0f, 4.5f, 3.0f, 5.5f } },
+        { L"Acoustic / Chill",        {  1.0f, 1.5f, 0.0f,-0.5f, 0.0f, 1.0f, 2.0f, 2.5f, 2.5f, 2.0f }, { 5.5f, 5.0f, 4.0f, 1.0f, 1.0f } },
+        { L"Loa laptop / \u0110T",    { -2.0f, 1.5f, 3.0f,-1.0f, 0.0f, 1.5f, 3.0f, 2.5f, 1.5f, 0.5f }, { 5.5f, 2.5f, 2.5f, 3.0f, 2.5f } },
+        { L"Karaoke m\u01b0\u1ee3t",  {  1.0f, 1.5f, 0.0f,-1.5f,-0.5f, 1.5f, 2.5f, 1.5f, 1.0f, 0.5f }, { 5.0f, 4.0f, 4.0f, 2.0f, 2.0f } },
+        { L"Ph\u1eb3ng (G\u1ed1c)",   {  0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f } },
+    };
+    static constexpr int kPresetCount = 7;
+
+    static const float kSrcFreqs[10] = { 32.f, 64.f, 125.f, 250.f, 500.f, 1000.f, 2000.f, 4000.f, 8000.f, 16000.f };
+
+    static float interpDb(float freq, const float gains[10])
+    {
+        if (freq <= kSrcFreqs[0]) return gains[0];
+        if (freq >= kSrcFreqs[9]) return gains[9];
+        const float tLog = std::log2(freq);
+        for (int i = 0; i < 9; ++i)
+        {
+            if (freq >= kSrcFreqs[i] && freq <= kSrcFreqs[i + 1])
+            {
+                const float r = (tLog - std::log2(kSrcFreqs[i])) / (std::log2(kSrcFreqs[i + 1]) - std::log2(kSrcFreqs[i]));
+                return gains[i] * (1.0f - r) + gains[i + 1] * r;
+            }
+        }
+        return 0.0f;
+    }
+
+    static juce::Colour accentRed() { return juce::Colour(0xffea384c); }
+    static juce::Colour cardBg()    { return juce::Colour(0xff101013); }
+    static juce::Colour cardLine()  { return juce::Colour(0xff27272e); }
+    static juce::Colour btnDark()   { return juce::Colour(0xff1c1c22); }
+    static juce::Colour txtMain()   { return juce::Colour(0xfff1f1f4); }
+    static juce::Colour txtMuted()  { return juce::Colour(0xff9ca3af); }
+
+    static juce::Font uiFont(float h, bool bold = false)
+    {
+        return juce::Font(juce::FontOptions("Segoe UI", h, bold ? juce::Font::bold : juce::Font::plain));
+    }
+
+    static juce::String dirLabel(float deg)
+    {
+        float d = deg;
+        while (d > 180.0f) d -= 360.0f;
+        while (d < -180.0f) d += 360.0f;
+        float a = std::fabs(d);
+        if (a <= 45.0f) return juce::String(L"Tr\u01b0\u1edbc");
+        if (a >= 135.0f) return juce::String(L"Sau");
+        return d > 0.0f ? juce::String(L"Ph\u1ea3i") : juce::String(L"Tr\u00e1i");
+    }
+}
+
+//==============================================================================
+YmRadarDial::YmRadarDial()
+{
+    setMouseCursor(juce::MouseCursor::PointingHandCursor);
+}
+
+void YmRadarDial::paint(juce::Graphics& g)
+{
+    auto b = getLocalBounds().toFloat().reduced(2.0f);
+    const float r = juce::jmin(b.getWidth(), b.getHeight()) * 0.5f;
+    const auto c = b.getCentre();
+
+    g.setColour(juce::Colour(0xff0b0b0e));
+    g.fillEllipse(c.x - r, c.y - r, r * 2.0f, r * 2.0f);
+    g.setColour(ym_ui::cardLine());
+    g.drawEllipse(c.x - r, c.y - r, r * 2.0f, r * 2.0f, 1.2f);
+
+    // Inner guide ring
+    g.setColour(juce::Colour(0x446b7280));
+    float ir = r * 0.58f;
+    g.drawEllipse(c.x - ir, c.y - ir, ir * 2.0f, ir * 2.0f, 1.0f);
+    g.drawLine(c.x - r + 6.0f, c.y, c.x + r - 6.0f, c.y, 0.8f);
+    g.drawLine(c.x, c.y - r + 6.0f, c.x, c.y + r - 6.0f, 0.8f);
+
+    // Direction labels
+    g.setFont(ym_ui::uiFont(9.5f, true));
+    g.setColour(ym_ui::txtMuted());
+    g.drawText(juce::String(L"Tr\u01b0\u1edbc"), juce::Rectangle<float>(c.x - 22.0f, c.y - r + 3.0f, 44.0f, 12.0f), juce::Justification::centred);
+    g.drawText(juce::String(L"Sau"), juce::Rectangle<float>(c.x - 18.0f, c.y + r - 15.0f, 36.0f, 12.0f), juce::Justification::centred);
+    g.drawText("T", juce::Rectangle<float>(c.x - r + 4.0f, c.y - 6.0f, 14.0f, 12.0f), juce::Justification::centred);
+    g.drawText("P", juce::Rectangle<float>(c.x + r - 18.0f, c.y - 6.0f, 14.0f, 12.0f), juce::Justification::centred);
+
+    // Center head dot
+    g.setColour(juce::Colour(0xff1e1e26));
+    g.fillEllipse(c.x - 8.0f, c.y - 8.0f, 16.0f, 16.0f);
+    g.setColour(juce::Colour(0xff9ca3af));
+    g.drawEllipse(c.x - 8.0f, c.y - 8.0f, 16.0f, 16.0f, 1.3f);
+
+    // Orbit dot
+    const float rad = juce::degreesToRadians(angleDeg);
+    const float dr = r * 0.68f;
+    const float px = c.x + std::sin(rad) * dr;
+    const float py = c.y - std::cos(rad) * dr;
+
+    const auto dotCol = enabled3d ? ym_ui::accentRed() : juce::Colour(0xff6b7280);
+    g.setColour(dotCol.withAlpha(enabled3d ? 0.55f : 0.25f));
+    g.drawLine(c.x, c.y, px, py, 1.8f);
+
+    if (enabled3d)
+    {
+        g.setColour(dotCol.withAlpha(0.28f));
+        g.fillEllipse(px - 10.0f, py - 10.0f, 20.0f, 20.0f);
+    }
+    g.setColour(dotCol);
+    g.fillEllipse(px - 5.5f, py - 5.5f, 11.0f, 11.0f);
+    g.setColour(juce::Colours::white.withAlpha(0.85f));
+    g.drawEllipse(px - 5.5f, py - 5.5f, 11.0f, 11.0f, 1.2f);
+}
+
+void YmRadarDial::updateAngleFromPoint(juce::Point<float> p)
+{
+    auto c = getLocalBounds().toFloat().getCentre();
+    float dx = p.x - c.x;
+    float dy = p.y - c.y;
+    if (dx * dx + dy * dy < 9.0f) return;
+    float deg = juce::radiansToDegrees(std::atan2(dx, -dy));
+    if (onAngleDragged) onAngleDragged(deg);
+}
+
+void YmRadarDial::mouseDown(const juce::MouseEvent& e) { updateAngleFromPoint(e.position); }
+void YmRadarDial::mouseDrag(const juce::MouseEvent& e) { updateAngleFromPoint(e.position); }
+
+//==============================================================================
+YmStudioPanel::YmStudioPanel()
+{
+    setOpaque(false);
+
+    // 7 Quick preset buttons
+    for (int i = 0; i < ym_ui::kPresetCount; ++i)
+    {
+        auto* btn = new juce::TextButton(juce::String(ym_ui::kPresets[i].name));
+        btn->setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        btn->onClick = [this, i]() { applyPreset(i); };
+        addAndMakeVisible(btn);
+        presetBtns_.add(btn);
+    }
+
+    // Left Card: Swap L/R + Balance
+    lrTitle_.setText(juce::String(L"\u0110\u1ea3o loa Tr\u00e1i / Ph\u1ea3i & C\u00e2n b\u1eb1ng k\u00eanh"), juce::dontSendNotification);
+    lrTitle_.setFont(ym_ui::uiFont(12.5f, true));
+    lrTitle_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(lrTitle_);
+
+    swapBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    swapBtn_.onClick = [this]()
+    {
+        swapLr_ = !swapLr_;
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(swapBtn_);
+
+    balLabel_.setText(juce::String(L"C\u00e2n b\u1eb1ng loa (Balance)"), juce::dontSendNotification);
+    balLabel_.setFont(ym_ui::uiFont(11.5f));
+    balLabel_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(balLabel_);
+
+    balValue_.setFont(ym_ui::uiFont(11.5f, true));
+    balValue_.setJustificationType(juce::Justification::centredRight);
+    balValue_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(balValue_);
+
+    balSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    balSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    balSlider_.setRange(-100.0, 100.0, 1.0);
+    balSlider_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    balSlider_.onValueChange = [this]()
+    {
+        balance_ = static_cast<float>(balSlider_.getValue()) / 100.0f;
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(balSlider_);
+
+    auto setupQuickBtn = [this](juce::TextButton& b, float balVal)
+    {
+        b.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        b.onClick = [this, balVal]()
+        {
+            balance_ = balVal;
+            balSlider_.setValue(balVal * 100.0, juce::dontSendNotification);
+            writeIni();
+            syncUi();
+        };
+        addAndMakeVisible(b);
+    };
+    setupQuickBtn(testLeftBtn_, -1.0f);
+    setupQuickBtn(testCenterBtn_, 0.0f);
+    setupQuickBtn(testRightBtn_, 1.0f);
+    testCenterBtn_.setButtonText(juce::String(L"Gi\u1eefa (0%)"));
+
+    // Right Card: 3D / 8D Spatial
+    spTitle_.setText(juce::String(L"\u00c2m thanh kh\u00f4ng gian 3D / 8D"), juce::dontSendNotification);
+    spTitle_.setFont(ym_ui::uiFont(12.5f, true));
+    spTitle_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(spTitle_);
+
+    spAngleInfo_.setFont(ym_ui::uiFont(11.0f));
+    spAngleInfo_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(spAngleInfo_);
+
+    spToggleBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    spToggleBtn_.onClick = [this]()
+    {
+        spatialEnabled_ = !spatialEnabled_;
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(spToggleBtn_);
+
+    radar_.onAngleDragged = [this](float deg)
+    {
+        autoOrbit_ = false;
+        spatialEnabled_ = true;
+        manualAngle_ = juce::jlimit(-180.0f, 180.0f, std::round(deg));
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(radar_);
+
+    autoOrbitBtn_.setButtonText(juce::String(L"8D t\u1ef1 xoay"));
+    autoOrbitBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    autoOrbitBtn_.onClick = [this]()
+    {
+        autoOrbit_ = true;
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(autoOrbitBtn_);
+
+    fixedAngleBtn_.setButtonText(juce::String(L"G\u00f3c c\u1ed1 \u0111\u1ecbnh"));
+    fixedAngleBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    fixedAngleBtn_.onClick = [this]()
+    {
+        autoOrbit_ = false;
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(fixedAngleBtn_);
+
+    spParamLabel_.setFont(ym_ui::uiFont(11.0f));
+    spParamLabel_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(spParamLabel_);
+
+    spParamValue_.setFont(ym_ui::uiFont(11.0f, true));
+    spParamValue_.setJustificationType(juce::Justification::centredRight);
+    spParamValue_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(spParamValue_);
+
+    spParamSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    spParamSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    spParamSlider_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    spParamSlider_.onValueChange = [this]()
+    {
+        if (autoOrbit_)
+        {
+            orbitSpeed_ = juce::jlimit(0.04f, 0.50f, static_cast<float>(spParamSlider_.getValue()));
+        }
+        else
+        {
+            manualAngle_ = juce::jlimit(-180.0f, 180.0f, static_cast<float>(spParamSlider_.getValue()));
+        }
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(spParamSlider_);
+
+    roomLabel_.setText(juce::String(L"\u0110\u1ed9 s\u00e2u ph\u00f2ng (Reverb 3D)"), juce::dontSendNotification);
+    roomLabel_.setFont(ym_ui::uiFont(11.0f));
+    roomLabel_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(roomLabel_);
+
+    roomValue_.setFont(ym_ui::uiFont(11.0f, true));
+    roomValue_.setJustificationType(juce::Justification::centredRight);
+    roomValue_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(roomValue_);
+
+    roomSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    roomSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    roomSlider_.setRange(100.0, 160.0, 1.0);
+    roomSlider_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    roomSlider_.onValueChange = [this]()
+    {
+        roomWidth_ = static_cast<float>(roomSlider_.getValue()) / 100.0f;
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(roomSlider_);
+
+    loadIni();
+    syncUi();
+    updateTimerState();
+}
+
+YmStudioPanel::~YmStudioPanel()
+{
+    stopTimer();
+}
+
+juce::File YmStudioPanel::getIniFile()
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("FxSound").getChildFile("ymusic_dsp.ini");
+}
+
+void YmStudioPanel::syncFromIni()
+{
+    loadIni();
+    syncUi();
+    updateTimerState();
+}
+
+void YmStudioPanel::loadIni()
+{
+    auto f = getIniFile();
+    if (!f.existsAsFile()) return;
+    juce::StringArray lines;
+    f.readLines(lines);
+    for (auto& raw : lines)
+    {
+        auto line = raw.trim();
+        if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+        int eq = line.indexOfChar('=');
+        if (eq <= 0) continue;
+        auto k = line.substring(0, eq).trim();
+        auto v = line.substring(eq + 1).trim();
+        if (k == "swap_lr") swapLr_ = (v.getIntValue() != 0);
+        else if (k == "balance") balance_ = juce::jlimit(-1.0f, 1.0f, v.getFloatValue());
+        else if (k == "spatial_enabled") spatialEnabled_ = (v.getIntValue() != 0);
+        else if (k == "auto_orbit") autoOrbit_ = (v.getIntValue() != 0);
+        else if (k == "orbit_speed") orbitSpeed_ = juce::jlimit(0.04f, 0.50f, v.getFloatValue());
+        else if (k == "manual_angle") manualAngle_ = juce::jlimit(-180.0f, 180.0f, v.getFloatValue());
+        else if (k == "room_width") roomWidth_ = juce::jlimit(1.0f, 1.6f, v.getFloatValue());
+    }
+}
+
+void YmStudioPanel::writeIni()
+{
+    auto f = getIniFile();
+    f.getParentDirectory().createDirectory();
+    juce::String out;
+    out << "swap_lr=" << (swapLr_ ? 1 : 0) << "\r\n"
+        << "balance=" << juce::String(balance_, 2) << "\r\n"
+        << "spatial_enabled=" << (spatialEnabled_ ? 1 : 0) << "\r\n"
+        << "auto_orbit=" << (autoOrbit_ ? 1 : 0) << "\r\n"
+        << "orbit_speed=" << juce::String(orbitSpeed_, 2) << "\r\n"
+        << "manual_angle=" << juce::String(std::round(manualAngle_), 0) << "\r\n"
+        << "room_width=" << juce::String(roomWidth_, 2) << "\r\n";
+    f.replaceWithText(out, false, false, "\r\n");
+}
+
+void YmStudioPanel::syncUi()
+{
+    // Preset buttons
+    for (int i = 0; i < presetBtns_.size(); ++i)
+    {
+        bool act = (i == activePreset_);
+        presetBtns_[i]->setColour(juce::TextButton::buttonColourId, act ? ym_ui::accentRed().withAlpha(0.22f) : ym_ui::btnDark());
+        presetBtns_[i]->setColour(juce::TextButton::textColourOffId, act ? ym_ui::accentRed() : ym_ui::txtMain());
+    }
+
+    // Swap button
+    swapBtn_.setButtonText(swapLr_
+        ? juce::String(L"\u21c4  \u0110ang \u0111\u1ea3o loa Tr\u00e1i \u2194 Ph\u1ea3i   [B\u1eacT]")
+        : juce::String(L"\u21c4  \u0110\u1ea3o loa Tr\u00e1i \u2194 Ph\u1ea3i   [T\u1eaeT]"));
+    swapBtn_.setColour(juce::TextButton::buttonColourId, swapLr_ ? ym_ui::accentRed() : ym_ui::btnDark());
+    swapBtn_.setColour(juce::TextButton::textColourOffId, swapLr_ ? juce::Colours::white : ym_ui::txtMain());
+
+    // Balance
+    balSlider_.setValue(std::round(balance_ * 100.0f), juce::dontSendNotification);
+    int pct = static_cast<int>(std::round(balance_ * 100.0f));
+    if (pct == 0) balValue_.setText(juce::String(L"Gi\u1eefa (0%)"), juce::dontSendNotification);
+    else if (pct < 0) balValue_.setText(juce::String(L"Tr\u00e1i ") + juce::String(std::abs(pct)) + "%", juce::dontSendNotification);
+    else balValue_.setText(juce::String(L"Ph\u1ea3i ") + juce::String(pct) + "%", juce::dontSendNotification);
+
+    testLeftBtn_.setButtonText(swapLr_ ? juce::String(L"K\u00eanh T \u2192 ra P") : juce::String(L"K\u00eanh T (Tr\u00e1i)"));
+    testRightBtn_.setButtonText(swapLr_ ? juce::String(L"K\u00eanh P \u2192 ra T") : juce::String(L"K\u00eanh P (Ph\u1ea3i)"));
+    testLeftBtn_.setColour(juce::TextButton::buttonColourId, ym_ui::btnDark());
+    testCenterBtn_.setColour(juce::TextButton::buttonColourId, ym_ui::btnDark());
+    testRightBtn_.setColour(juce::TextButton::buttonColourId, ym_ui::btnDark());
+
+    // Spatial toggle
+    spToggleBtn_.setButtonText(spatialEnabled_ ? juce::String(L"3D \u0111ang B\u1eacT") : juce::String(L"B\u1eadt 3D / 8D"));
+    spToggleBtn_.setColour(juce::TextButton::buttonColourId, spatialEnabled_ ? ym_ui::accentRed() : ym_ui::btnDark());
+    spToggleBtn_.setColour(juce::TextButton::textColourOffId, spatialEnabled_ ? juce::Colours::white : ym_ui::txtMain());
+
+    // Mode buttons
+    autoOrbitBtn_.setColour(juce::TextButton::buttonColourId, autoOrbit_ ? ym_ui::accentRed().withAlpha(0.22f) : ym_ui::btnDark());
+    autoOrbitBtn_.setColour(juce::TextButton::textColourOffId, autoOrbit_ ? ym_ui::accentRed() : ym_ui::txtMuted());
+    fixedAngleBtn_.setColour(juce::TextButton::buttonColourId, !autoOrbit_ ? ym_ui::accentRed().withAlpha(0.22f) : ym_ui::btnDark());
+    fixedAngleBtn_.setColour(juce::TextButton::textColourOffId, !autoOrbit_ ? ym_ui::accentRed() : ym_ui::txtMuted());
+
+    // Speed or Fixed Angle slider
+    if (autoOrbit_)
+    {
+        spParamLabel_.setText(juce::String(L"T\u1ed1c \u0111\u1ed9 xoay v\u00f2ng 8D"), juce::dontSendNotification);
+        float sec = orbitSpeed_ > 0.001f ? (1.0f / orbitSpeed_) : 7.1f;
+        spParamValue_.setText(juce::String(sec, 1) + juce::String(L"s / v\u00f2ng"), juce::dontSendNotification);
+        spParamSlider_.setRange(0.04, 0.50, 0.01);
+        spParamSlider_.setValue(orbitSpeed_, juce::dontSendNotification);
+    }
+    else
+    {
+        spParamLabel_.setText(juce::String(L"G\u00f3c c\u1ed1 \u0111\u1ecbnh"), juce::dontSendNotification);
+        int deg = static_cast<int>(std::round(manualAngle_));
+        spParamValue_.setText((deg > 0 ? "+" : "") + juce::String(deg) + juce::String(L"\u00b0"), juce::dontSendNotification);
+        spParamSlider_.setRange(-180.0, 180.0, 1.0);
+        spParamSlider_.setValue(manualAngle_, juce::dontSendNotification);
+    }
+
+    // Room width
+    roomSlider_.setValue(std::round(roomWidth_ * 100.0f), juce::dontSendNotification);
+    int roomPct = static_cast<int>(std::round(((roomWidth_ - 1.0f) / 0.60f) * 100.0f));
+    roomValue_.setText(juce::String(juce::jlimit(0, 100, roomPct)) + "%", juce::dontSendNotification);
+
+    // Radar
+    radar_.enabled3d = spatialEnabled_;
+    radar_.autoOrbit = autoOrbit_;
+    float displayDeg = autoOrbit_ ? juce::radiansToDegrees(static_cast<float>(animPhaseRad_)) : manualAngle_;
+    while (displayDeg > 180.0f) displayDeg -= 360.0f;
+    while (displayDeg < -180.0f) displayDeg += 360.0f;
+    radar_.angleDeg = displayDeg;
+    spAngleInfo_.setText(ym_ui::dirLabel(displayDeg) + "  " + (displayDeg > 0 ? "+" : "") + juce::String(static_cast<int>(std::round(displayDeg))) + juce::String(L"\u00b0"), juce::dontSendNotification);
+    radar_.repaint();
+}
+
+void YmStudioPanel::updateTimerState()
+{
+    if (spatialEnabled_ && autoOrbit_)
+    {
+        if (!isTimerRunning()) startTimerHz(30);
+    }
+    else
+    {
+        stopTimer();
+    }
+}
+
+void YmStudioPanel::timerCallback()
+{
+    if (!spatialEnabled_ || !autoOrbit_) return;
+    animPhaseRad_ += (2.0 * juce::MathConstants<double>::pi * orbitSpeed_) / 30.0;
+    if (animPhaseRad_ >= 2.0 * juce::MathConstants<double>::pi)
+        animPhaseRad_ -= 2.0 * juce::MathConstants<double>::pi;
+
+    float deg = juce::radiansToDegrees(static_cast<float>(animPhaseRad_));
+    if (deg > 180.0f) deg -= 360.0f;
+    radar_.angleDeg = deg;
+    spAngleInfo_.setText(ym_ui::dirLabel(deg) + "  " + (deg > 0 ? "+" : "") + juce::String(static_cast<int>(std::round(deg))) + juce::String(L"\u00b0"), juce::dontSendNotification);
+    radar_.repaint();
+}
+
+void YmStudioPanel::applyPreset(int idx)
+{
+    if (idx < 0 || idx >= ym_ui::kPresetCount) return;
+    activePreset_ = idx;
+    const auto& p = ym_ui::kPresets[idx];
+    auto& ctrl = FxController::getInstance();
+
+    ctrl.setEffectValue(FxEffects::Fidelity, p.fx[0]);
+    ctrl.setEffectValue(FxEffects::Ambience, p.fx[1]);
+    ctrl.setEffectValue(FxEffects::Surround, p.fx[2]);
+    ctrl.setEffectValue(FxEffects::DynamicBoost, p.fx[3]);
+    ctrl.setEffectValue(FxEffects::Bass, p.fx[4]);
+
+    int nb = ctrl.getNumEqBands();
+    for (int i = 0; i < nb; ++i)
+    {
+        float f = ctrl.getEqBandFrequency(i);
+        float db = juce::jlimit(-12.0f, 12.0f, std::round(ym_ui::interpDb(f, p.bands)));
+        ctrl.setEqBandBoostCut(i, db);
+    }
+
+    syncUi();
+    if (onPresetApplied) onPresetApplied();
+}
+
+void YmStudioPanel::paint(juce::Graphics& g)
+{
+    // Left Card
+    g.setColour(ym_ui::cardBg());
+    g.fillRoundedRectangle(0.0f, 38.0f, 438.0f, 150.0f, 8.0f);
+    g.setColour(ym_ui::cardLine());
+    g.drawRoundedRectangle(0.5f, 38.5f, 437.0f, 149.0f, 8.0f, 1.0f);
+
+    // Right Card
+    g.setColour(ym_ui::cardBg());
+    g.fillRoundedRectangle(452.0f, 38.0f, 508.0f, 150.0f, 8.0f);
+    g.setColour(ym_ui::cardLine());
+    g.drawRoundedRectangle(452.5f, 38.5f, 507.0f, 149.0f, 8.0f, 1.0f);
+}
+
+void YmStudioPanel::resized()
+{
+    // Top preset strip
+    const int n = presetBtns_.size();
+    if (n > 0)
+    {
+        const int gap = 6;
+        const int bw = (getWidth() - gap * (n - 1)) / n;
+        for (int i = 0; i < n; ++i)
+            presetBtns_[i]->setBounds(i * (bw + gap), 0, bw, 30);
+    }
+
+    // Left Card
+    lrTitle_.setBounds(14, 46, 360, 18);
+    swapBtn_.setBounds(14, 68, 410, 30);
+    balLabel_.setBounds(14, 104, 220, 16);
+    balValue_.setBounds(264, 104, 160, 16);
+    balSlider_.setBounds(8, 120, 422, 24);
+    testLeftBtn_.setBounds(14, 150, 150, 26);
+    testCenterBtn_.setBounds(172, 150, 94, 26);
+    testRightBtn_.setBounds(274, 150, 150, 26);
+
+    // Right Card (offset x=452)
+    const int rx = 452;
+    spTitle_.setBounds(rx + 14, 46, 228, 22);
+    spAngleInfo_.setBounds(rx + 236, 48, 114, 18);
+    spToggleBtn_.setBounds(rx + 358, 44, 136, 26);
+
+    radar_.setBounds(rx + 14, 76, 104, 104);
+
+    autoOrbitBtn_.setBounds(rx + 132, 76, 116, 24);
+    fixedAngleBtn_.setBounds(rx + 256, 76, 116, 24);
+
+    spParamLabel_.setBounds(rx + 132, 106, 220, 16);
+    spParamValue_.setBounds(rx + 362, 106, 130, 16);
+    spParamSlider_.setBounds(rx + 126, 120, 372, 22);
+
+    roomLabel_.setBounds(rx + 132, 145, 220, 16);
+    roomValue_.setBounds(rx + 362, 145, 130, 16);
+    roomSlider_.setBounds(rx + 126, 159, 372, 22);
+}
+
+//==============================================================================
+FxProView::FxProView() : tool_tip_(this)
+{
+    addAndMakeVisible(audio_controls_);
+    addAndMakeVisible(equalizer_);
+    addChildComponent(visualizer_);
+    addAndMakeVisible(ym_panel_);
+
+    ym_panel_.onPresetApplied = [this]()
+    {
+        audio_controls_.update();
+        equalizer_.update();
+    };
+
+    equalizer_.addMouseListener(this, true);
+    audio_controls_.addMouseListener(this, true);
+
+    auto& theme = dynamic_cast<LookAndFeel_V4&>(getLookAndFeel());
+
+    tool_tip_.setColour(TooltipWindow::ColourIds::textColourId, theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::defaultText));
+    tool_tip_.setOpaque(false);
+
+    setOpaque(false);
+    setSize(WIDTH, HEIGHT);
+}
+
+void FxProView::startVisualizer()
+{
+    visualizer_.setVisible(false);
+}
+
+void FxProView::pauseVisualizer()
+{
+    visualizer_.pause();
+}
+
+void FxProView::update()
+{
+    audio_controls_.update();
+    equalizer_.update();
+
+    visualizer_.calcGradient();
+
+    if (FxController::getInstance().isAudioProcessing())
+    {
+        visualizer_.reset();
+    }
+
+    visualizer_.setVisible(false);
+    visualizer_.pause();
+    setSize(WIDTH, HEIGHT + 20);
+    resized();
+    equalizer_.showValues(true);
+    audio_controls_.showValues(true);
+}
+
+void FxProView::setLookAndFeel()
+{
+    audio_controls_.setLookAndFeel();
+}
+
+void FxProView::resized()
+{
+    auto component_bounds = juce::Rectangle<int>(PRESET_LIST_X, LIST_Y, LIST_WIDTH, LIST_HEIGHT);
+    preset_list_.setBounds(component_bounds);
+
+    component_bounds = juce::Rectangle<int>(OUTPUT_LIST_X, LIST_Y, LIST_WIDTH, LIST_HEIGHT);
+    endpoint_list_.setBounds(component_bounds);
+
+    auto visualizer_offset = 0;
+    if (visualizer_.isVisible())
+    {
+        visualizer_.setBounds(40, preset_list_.getBottom() + 20, visualizer_.getWidth(), visualizer_.getHeight());
+        visualizer_offset = visualizer_.getHeight() + 20;
+    }
+
+    audio_controls_.setBounds(audio_controls_.getBounds().withX(AUDIO_X).withY(AUDIO_Y + visualizer_offset));
+    equalizer_.setBounds(equalizer_.getBounds().withX(audio_controls_.getRight() + 16).withY(AUDIO_Y + visualizer_offset));
+
+    int panelY = juce::jmax(audio_controls_.getBottom(), equalizer_.getBottom()) + 12;
+    ym_panel_.setBounds(40, panelY, 960, YM_PANEL_H - 2);
+}
+
+void FxProView::paint(Graphics& g)
+{
+    auto& theme = dynamic_cast<LookAndFeel_V4&>(getLookAndFeel());
+
+    auto visualizer_offset = 0;
+    if (visualizer_.isVisible())
+    {
+        visualizer_offset = visualizer_.getHeight() + 20;
+    }
+
+    g.setFillType(FillType(theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::windowBackground)));
+    g.fillAll();
+
+    float cardH = static_cast<float>(ym_panel_.getBottom() > 0 ? (ym_panel_.getBottom() - 4) : (347 + visualizer_offset + YM_PANEL_H));
+    g.setFillType(FillType(Colour(FXCOLOR(PanelBackground)).withAlpha(0.2f)));
+    g.fillRoundedRectangle(20.0f, 16.0f, 1000.0f, cardH, 8.0f);
+
+    auto enable_controls = FxModel::getModel().getPowerState();
+
+    preset_list_.setEnabled(enable_controls);
+    audio_controls_.setEnabled(enable_controls);
+    equalizer_.setEnabled(enable_controls);
+    visualizer_.setEnabled(enable_controls);
+    ym_panel_.setEnabled(enable_controls);
+}
+
+void FxProView::comboBoxChanged(ComboBox* combobox)
+{
+    FxView::comboBoxChanged(combobox);
+}
+
+void FxProView::modelChanged(FxModel::Event model_event)
+{
+    FxView::modelChanged(model_event);
+
+    if (model_event == FxModel::Event::PresetSelected)
+    {
+        update();
+    }
+}
+
+void FxProView::mouseEnter(const MouseEvent& mouse_event)
+{
+    FxView::mouseEnter(mouse_event);
+}
+
+void FxProView::mouseExit(const MouseEvent& mouse_event)
+{
+    FxView::mouseEnter(mouse_event);
+}
+
+===== fxsound\Source\GUI\FxEqualizer.cpp =====
+#include "FxEqualizer.h"
+#include "FxController.h"
+#include "FxTheme.h"
+#include <cmath>
+
+namespace ym_eq_led
+{
+    static juce::Colour colTop(int i)
+    {
+        switch (i % 3)
+        {
+            case 0:  return juce::Colour(0xffff3b4e); // Laser Red
+            case 1:  return juce::Colour(0xff00ff80); // Neon Emerald
+            default: return juce::Colour(0xff29a3ff); // Electric Blue
+        }
+    }
+
+    static juce::Colour colBot(int i)
+    {
+        switch (i % 3)
+        {
+            case 0:  return juce::Colour(0xffb80d22);
+            case 1:  return juce::Colour(0xff00a64f);
+            default: return juce::Colour(0xff0052cc);
+        }
+    }
+
+    static juce::Colour colPeak(int i)
+    {
+        switch (i % 3)
+        {
+            case 0:  return juce::Colour(0xffffdce0);
+            case 1:  return juce::Colour(0xffdcffec);
+            default: return juce::Colour(0xffdcf0ff);
+        }
+    }
+}
+
+FxEqualizer::FxEqualizer()
+{
+    auto& controller = FxController::getInstance();
+    int num_bands = controller.getNumEqBands();
+    labels_.resize(num_bands);
+    band_boosts_.resize(num_bands);
+    center_frequencies_.resize(num_bands);
+    band_gain_values_.resize(num_bands, 0.0f);
+
+    led_raw_.resize(FxController::NUM_SPECTRUM_BANDS);
+    led_levels_.assign(num_bands, 0.0f);
+    led_peaks_.assign(num_bands, 0.0f);
+    led_hold_.assign(num_bands, 0);
+
+    float min_freq, max_freq;
+    for (int i = 0; i < num_bands; i++)
+    {
+        labels_[i].reset(new Label());
+        band_boosts_[i].reset(new FxEqSlider(i, MAX_GAIN));
+        center_frequencies_[i].reset(new FxBandCenterFreqSlider(i, *labels_[i]));
+
+        labels_[i]->setJustificationType(Justification::centredTop);
+        labels_[i]->setBorderSize(BorderSize<int>(0));
+        addAndMakeVisible(labels_[i].get());
+
+        band_boosts_[i]->setSliderStyle(Slider::LinearVertical);
+        band_boosts_[i]->setRange(-MAX_GAIN, MAX_GAIN, 1.0);
+        band_boosts_[i]->setTextBoxStyle(Slider::NoTextBox, false, 0, 0);
+        band_boosts_[i]->addListener(this);
+        addAndMakeVisible(band_boosts_[i].get());
+
+        center_frequencies_[i]->setRotaryParameters(3.66519f, 8.90118f, true);
+        controller.getEqBandFrequencyRange(i, &min_freq, &max_freq);
+        center_frequencies_[i]->setRange(min_freq, max_freq, 1.0);
+        center_frequencies_[i]->setFrequency(controller.getEqBandFrequency(i));
+        addAndMakeVisible(center_frequencies_[i].get());
+    }
+
+    highlight_mode_ = false;
+    setSize(WIDTH, HEIGHT);
+
+#if JUCE_MAJOR_VERSION >= 8
+    led_vblank_ = std::make_unique<juce::VBlankAttachment>(
+        this,
+        [this](double timestamp)
+        {
+            if (!isShowing())
+                return;
+            constexpr double fps_interval = 1.0 / 60.0;
+            if (timestamp - last_led_time_ >= fps_interval)
+            {
+                last_led_time_ = timestamp;
+                updateLedSpectrum();
+                repaint();
+            }
+        });
+#endif
+}
+
+void FxEqualizer::reinit(int num_bands)
+{
+    auto& controller = FxController::getInstance();
+    removeAllChildren();
+    tooltips_valid_ = false;
+
+    labels_.clear();
+    band_boosts_.clear();
+    center_frequencies_.clear();
+    band_gain_values_.clear();
+
+    labels_.resize(num_bands);
+    band_boosts_.resize(num_bands);
+    center_frequencies_.resize(num_bands);
+    band_gain_values_.resize(num_bands, 0.0f);
+
+    led_levels_.assign(num_bands, 0.0f);
+    led_peaks_.assign(num_bands, 0.0f);
+    led_hold_.assign(num_bands, 0);
+
+    float min_freq, max_freq;
+    for (int i = 0; i < num_bands; i++)
+    {
+        labels_[i].reset(new Label());
+        band_boosts_[i].reset(new FxEqSlider(i, MAX_GAIN));
+        center_frequencies_[i].reset(new FxBandCenterFreqSlider(i, *labels_[i]));
+
+        labels_[i]->setJustificationType(Justification::centredTop);
+        labels_[i]->setBorderSize(BorderSize<int>(0));
+        addAndMakeVisible(labels_[i].get());
+
+        band_boosts_[i]->setSliderStyle(Slider::LinearVertical);
+        band_boosts_[i]->setRange(-MAX_GAIN, MAX_GAIN, 1.0);
+        band_boosts_[i]->setTextBoxStyle(Slider::NoTextBox, false, 0, 0);
+        band_boosts_[i]->addListener(this);
+        addAndMakeVisible(band_boosts_[i].get());
+
+        center_frequencies_[i]->setRotaryParameters(3.66519f, 8.90118f, true);
+        controller.getEqBandFrequencyRange(i, &min_freq, &max_freq);
+        center_frequencies_[i]->setRange(min_freq, max_freq, 1.0);
+        center_frequencies_[i]->setFrequency(controller.getEqBandFrequency(i));
+        addAndMakeVisible(center_frequencies_[i].get());
+    }
+
+    resized();
+    update();
+    showValues(true);
+}
+
+void FxEqualizer::updateLedSpectrum()
+{
+    const int nBands = static_cast<int>(band_boosts_.size());
+    if (nBands <= 0) return;
+
+    if (static_cast<int>(led_levels_.size()) != nBands)
+    {
+        led_levels_.assign(nBands, 0.0f);
+        led_peaks_.assign(nBands, 0.0f);
+        led_hold_.assign(nBands, 0);
+    }
+
+    const bool processing = isEnabled() && FxController::getInstance().isAudioProcessing();
+    if (processing)
+    {
+        FxController::getInstance().getSpectrumBandValues(led_raw_);
+    }
+
+    const int nSrc = led_raw_.size();
+    for (int i = 0; i < nBands; ++i)
+    {
+        float target = 0.0f;
+        if (processing && nSrc > 0)
+        {
+            const float norm = (nBands > 1) ? (static_cast<float>(i) / static_cast<float>(nBands - 1)) : 0.0f;
+            const float pos = norm * static_cast<float>(juce::jmax(1, nSrc - 1));
+            const int i0 = juce::jlimit(0, nSrc - 1, static_cast<int>(pos));
+            const int i1 = juce::jlimit(0, nSrc - 1, i0 + 1);
+            const float frac = pos - static_cast<float>(i0);
+
+            float v0 = led_raw_[i0];
+            float v1 = led_raw_[i1];
+            if (v0 < 0.0f || v0 > 1.0f) v0 = 0.0f;
+            if (v1 < 0.0f || v1 > 1.0f) v1 = 0.0f;
+
+            float raw = v0 * (1.0f - frac) + v1 * frac;
+            float lift = 1.05f + 0.72f * norm;
+            target = juce::jlimit(0.0f, 1.0f, std::pow(raw * lift, 0.76f));
+        }
+
+        float cur = led_levels_[i];
+        float coeff = (target > cur) ? 0.65f : 0.17f;
+        cur += (target - cur) * coeff;
+        if (cur < 0.004f) cur = 0.0f;
+        led_levels_[i] = cur;
+
+        if (cur >= led_peaks_[i])
+        {
+            led_peaks_[i] = cur;
+            led_hold_[i] = 18;
+        }
+        else if (led_hold_[i] > 0)
+        {
+            led_hold_[i] -= 1;
+        }
+        else
+        {
+            led_peaks_[i] = juce::jmax(0.0f, led_peaks_[i] - 0.025f);
+        }
+    }
+}
+
+void FxEqualizer::sliderValueChanged(Slider*) {}
+
+void FxEqualizer::sliderDragStarted(Slider* slider)
+{
+    if (highlight_mode_) return;
+
+    if (ModifierKeys::getCurrentModifiersRealtime().isAltDown())
+    {
+        auto& controller = FxController::getInstance();
+        highlight_mode_ = true;
+        startTimerHz(30);
+
+        for (auto i = 0; i < band_boosts_.size(); i++)
+        {
+            if (band_boosts_[i].get() != slider)
+            {
+                band_boosts_[i]->setEnabled(false);
+                band_boosts_[i]->showValue(false);
+                band_gain_values_[i] = controller.getEqBandBoostCut(i);
+            }
+        }
+    }
+}
+
+void FxEqualizer::sliderDragEnded(Slider* slider)
+{
+    if (highlight_mode_)
+    {
+        auto& controller = FxController::getInstance();
+        highlight_mode_ = false;
+
+        for (auto i = 0; i < band_boosts_.size(); i++)
+        {
+            if (band_boosts_[i].get() != slider)
+            {
+                band_boosts_[i]->setEnabled(true);
+                band_boosts_[i]->showValue(true);
+                controller.setEqBandBoostCut(i, band_gain_values_[i]);
+                band_boosts_[i]->setValue(band_gain_values_[i], NotificationType::dontSendNotification);
+            }
+        }
+    }
+}
+
+void FxEqualizer::timerCallback()
+{
+    auto& controller = FxController::getInstance();
+    if (highlight_mode_)
+    {
+        auto done = false;
+        for (auto i = 0; i < band_boosts_.size(); i++)
+        {
+            if (!band_boosts_[i]->isEnabled())
+            {
+                auto gain = controller.getEqBandBoostCut(i);
+                if (gain != -(MAX_GAIN - 2))
+                {
+                    done = true;
+                    if (gain < -(MAX_GAIN - 2))
+                    {
+                        controller.setEqBandBoostCut(i, gain + 1.0f);
+                        band_boosts_[i]->setValue(gain + 1.0f, NotificationType::dontSendNotification);
+                    }
+                    else
+                    {
+                        controller.setEqBandBoostCut(i, gain - 1.0f);
+                        band_boosts_[i]->setValue(gain - 1.0f, NotificationType::dontSendNotification);
+                    }
+                }
+            }
+        }
+        if (!done) stopTimer();
+    }
+    else
+    {
+        stopTimer();
+    }
+}
+
+void FxEqualizer::update()
+{
+    auto& controller = FxController::getInstance();
+    for (auto i = 0; i < band_boosts_.size() && i < controller.getNumEqBands(); i++)
+    {
+        auto value = controller.getEqBandBoostCut(i);
+        if (value >= -MAX_GAIN && value <= MAX_GAIN)
+            band_boosts_[i]->setGainValue(value);
+
+        auto freq = controller.getEqBandFrequency(i);
+        center_frequencies_[i]->setFrequency(freq);
+    }
+}
+
+void FxEqualizer::showValues(bool show)
+{
+    for (int i = 0; i < band_boosts_.size(); i++)
+        band_boosts_[i]->showValue(show);
+}
+
+void FxEqualizer::resized()
+{
+    auto& controller = FxController::getInstance();
+    int num_bands = controller.getNumEqBands();
+    if (num_bands != static_cast<int>(labels_.size()))
+    {
+        repaint();
+        return;
+    }
+
+    auto bounds = getLocalBounds();
+    int x = X_MARGIN;
+    int width = (bounds.getWidth() - X_MARGIN * 2) / static_cast<int>(labels_.size());
+    int rotary_width = jmin(ROTARY_SLIDER_HEIGHT, width);
+    bool show_center_frequencies = (labels_.size() <= 10);
+
+    auto& theme = dynamic_cast<FxTheme&>(getLookAndFeel());
+    for (auto i = 0; i < labels_.size(); i++)
+    {
+        center_frequencies_[i]->setVisible(show_center_frequencies);
+        if (show_center_frequencies)
+        {
+            labels_[i]->setFont(theme.getNormalFont().withHeight(LABEL_HEIGHT));
+            band_boosts_[i]->setBounds(x + (width - FxTheme::SLIDER_THUMB_RADIUS * 4) / 2, Y_MARGIN, FxTheme::SLIDER_THUMB_RADIUS * 4, SLIDER_HEIGHT);
+            labels_[i]->setBounds(x, band_boosts_[i]->getBottom() + 6, width, LABEL_HEIGHT);
+            center_frequencies_[i]->setBounds(x + (width - rotary_width) / 2, labels_[i]->getBottom() + 4, rotary_width, rotary_width);
+        }
+        else
+        {
+            float fSize = (labels_.size() >= 20) ? 8.5f : 9.5f;
+            labels_[i]->setFont(Font(FontOptions("Segoe UI", fSize, Font::plain)));
+            band_boosts_[i]->setBounds(x + (width - FxTheme::SLIDER_THUMB_RADIUS * 4) / 2, Y_MARGIN, FxTheme::SLIDER_THUMB_RADIUS * 4, SLIDER_HEIGHT + ROTARY_SLIDER_HEIGHT);
+            labels_[i]->setBounds(x - 1, band_boosts_[i]->getBottom() + 6, width + 2, LABEL_HEIGHT * 2);
+        }
+        x += width;
+    }
+}
+
+void FxEqualizer::updateTooltips(int num_bands)
+{
+    auto& controller = FxController::getInstance();
+    auto hidden = controller.isHelpTooltipsHidden();
+    auto language = controller.getLanguage();
+    if (tooltips_valid_ && tooltips_hidden_ == hidden && tooltips_num_bands_ == num_bands && tooltips_language_ == language)
+        return;
+
+    tooltips_valid_ = true;
+    tooltips_hidden_ = hidden;
+    tooltips_num_bands_ = num_bands;
+    tooltips_language_ = language;
+
+    if (hidden)
+    {
+        for (int i = 0; i < num_bands; i++)
+        {
+            band_boosts_[i]->setTooltip("");
+            center_frequencies_[i]->setTooltip("");
+        }
+        return;
+    }
+
+    StringArray tool_tips = {
+        TRANS("Hyper-low Bass - First band for very low frequencies down to 20 Hz."),
+        TRANS("Super-low Bass. Increase this for more rumble and \"thump\", decrease if there's too much boominess."),
+        TRANS("Center of your Bass sound. Increase this for a fuller low end, decrease if the bass sounds overwhelming."),
+        TRANS("The low end of your mid-range. Increase this to make vocals sound rich and warm, decrease it to help control instruments that sound loud and muffled."),
+        TRANS("A focal point of the low-mid-range. Increase this to bring out electric guitars and vocal volume, decrease it to reduce any \"boxy\" tones."),
+        TRANS("The center mid-range band. Increase this to drastically boost rhythm instruments and snare hits, reduce it to cut out \"nasal\" tones."),
+        TRANS("The high-mid-range. Increase this to get more instrumental harmonics, reduce it to improve drums that have too much \"clickiness\" or orchestral instruments that are piercing."),
+        TRANS("The lower end of the high-end range. Increase this for more vocal clarity and articulation, reduce it and move the frequency wheel up and down to find and cut out overly loud \"S\" and \"T\" sounds."),
+        TRANS("The core high-end range. Increase this to make your audio sound more like it's in an airy, large space, reduce it to help with room noises and unwanted echoing."),
+        TRANS("The highest range of average human hearing. Increase this to give your sound more of a crisp tone, with lots of overtones. Reduce it to remove hiss or painfully high sounds.")
+    };
+
+    String center_freq_tip = TRANS("This wheel allows you to adjust which frequencies this EQ band is affecting\r\n"
+                                   "up or down to target different frequencies/pitches. The EQ slider above\r\n"
+                                   "controls the volume of this EQ band. Increase or decrease to boost or cut\r\n"
+                                   "a portion of your audio's frequencies, without modifying the rest of your sound.");
+
+    for (int i = 0; i < num_bands; i++)
+    {
+        if (num_bands == 10) band_boosts_[i]->setTooltip(tool_tips[i]);
+        center_frequencies_[i]->setTooltip(center_freq_tip);
+    }
+}
+
+void FxEqualizer::paint(Graphics& g)
+{
+    auto& controller = FxController::getInstance();
+    int num_bands = controller.getNumEqBands();
+    if (num_bands != static_cast<int>(labels_.size()))
+        reinit(num_bands);
+
+    auto bounds = getLocalBounds();
+    const bool enabled = isEnabled();
+
+    // 1. Razor-sharp OLED dark background
+    g.setColour(juce::Colour(0xff06060a));
+    g.fillRoundedRectangle(bounds.toFloat(), 8.0f);
+    g.setColour(juce::Colour(0xff1e202a));
+    g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), 8.0f, 1.0f);
+
+    // 2. Rainbow Neon Glass Bars + Flowing Luminous Wave behind every draggable EQ slider!
+    const int nBands = static_cast<int>(band_boosts_.size());
+    if (nBands > 0 && static_cast<int>(led_levels_.size()) == nBands)
+    {
+        auto rainbowAt = [](float t) -> juce::Colour
+        {
+            t = juce::jlimit(0.0f, 1.0f, t);
+            struct Stop { float p; juce::uint8 r, g, b; };
+            static const Stop s[] = {
+                { 0.00f, 0x9b, 0x1c, 0xff }, { 0.16f, 0xff, 0x14, 0xa8 },
+                { 0.30f, 0xff, 0x22, 0x38 }, { 0.45f, 0xff, 0x8c, 0x00 },
+                { 0.58f, 0xff, 0xe8, 0x00 }, { 0.72f, 0x18, 0xff, 0x72 },
+                { 0.86f, 0x00, 0xe5, 0xff }, { 1.00f, 0x1e, 0x78, 0xff }
+            };
+            for (int k = 0; k < 7; ++k)
+                if (t >= s[k].p && t <= s[k + 1].p)
+                {
+                    float f = (t - s[k].p) / (s[k + 1].p - s[k].p);
+                    return juce::Colour::fromRGB(
+                        static_cast<juce::uint8>(s[k].r + (s[k + 1].r - s[k].r) * f),
+                        static_cast<juce::uint8>(s[k].g + (s[k + 1].g - s[k].g) * f),
+                        static_cast<juce::uint8>(s[k].b + (s[k + 1].b - s[k].b) * f));
+                }
+            return juce::Colour(0xff1e78ff);
+        };
+        auto addStops = [](juce::ColourGradient& grad, float a)
+        {
+            grad.addColour(0.16, juce::Colour(0xffff14a8).withAlpha(a));
+            grad.addColour(0.30, juce::Colour(0xffff2238).withAlpha(a));
+            grad.addColour(0.45, juce::Colour(0xffff8c00).withAlpha(a));
+            grad.addColour(0.58, juce::Colour(0xffffe800).withAlpha(a));
+            grad.addColour(0.72, juce::Colour(0xff18ff72).withAlpha(a));
+            grad.addColour(0.86, juce::Colour(0xff00e5ff).withAlpha(a));
+        };
+
+        const float leftX = static_cast<float>(band_boosts_.front()->getX() + band_boosts_.front()->getWidth() / 2);
+        const float rightX = static_cast<float>(band_boosts_.back()->getX() + band_boosts_.back()->getWidth() / 2);
+        const float topY = static_cast<float>(band_boosts_[0]->getY() + 8);
+        const float botY = static_cast<float>(band_boosts_[0]->getBottom() - 8);
+        const float baseY = topY + (botY - topY) * 0.78f;
+        const float maxUp = baseY - topY;
+        const float barW = static_cast<float>(juce::jlimit(4, 14, ((bounds.getWidth() - X_MARGIN * 2) / nBands) / 2));
+
+        // Ambient rainbow backdrop glow
+        if (enabled)
+        {
+            juce::ColourGradient agL(juce::Colour(0x289b1cff), leftX + 60.0f, baseY, juce::Colours::transparentBlack, bounds.getWidth() * 0.45f, topY, true);
+            g.setGradientFill(agL); g.fillRoundedRectangle(bounds.toFloat(), 8.0f);
+            juce::ColourGradient agR(juce::Colour(0x2600e5ff), rightX - 60.0f, baseY, juce::Colours::transparentBlack, bounds.getWidth() * 0.55f, topY, true);
+            g.setGradientFill(agR); g.fillRoundedRectangle(bounds.toFloat(), 8.0f);
+        }
+
+        const float animP = static_cast<float>(last_led_time_) * 2.2f;
+        juce::Path waveMain, waveFill, reflFill;
+        const float spanX = juce::jmax(1.0f, rightX - leftX);
+
+        for (int i = 0; i < nBands; ++i)
+        {
+            const float u = (nBands > 1) ? (static_cast<float>(i) / static_cast<float>(nBands - 1)) : 0.5f;
+            const float cx = static_cast<float>(band_boosts_[i]->getX() + band_boosts_[i]->getWidth() / 2);
+            const float lvl = enabled ? led_levels_[i] : 0.0f;
+            const float pk  = enabled ? led_peaks_[i] : 0.0f;
+            const float colH = juce::jmax(4.0f, (0.04f + lvl * 0.96f) * maxUp);
+            const float by = baseY - colH;
+            const juce::Colour col = enabled ? rainbowAt(u) : juce::Colour(0xff3e404a);
+
+            juce::ColourGradient bg(col.withAlpha(lvl > 0.02f ? 0.44f : 0.22f), cx - barW * 0.5f, by,
+                                    col.withAlpha(0.04f), cx - barW * 0.5f, baseY, false);
+            g.setGradientFill(bg);
+            g.fillRoundedRectangle(cx - barW * 0.5f, by, barW, colH, 1.5f);
+            g.setColour(col.withAlpha(enabled ? 0.55f : 0.20f));
+            g.drawRoundedRectangle(cx - barW * 0.5f, by, barW, colH, 1.5f, 1.0f);
+            if (enabled && lvl > 0.04f)
+            {
+                g.setColour(juce::Colours::white.withAlpha(0.75f));
+                g.fillRect(cx - barW * 0.5f, by, barW, 1.5f);
+            }
+            if (enabled && pk > lvl + 0.05f)
+            {
+                float py = baseY - pk * maxUp;
+                g.setColour(col.interpolatedWith(juce::Colours::white, 0.55f).withAlpha(0.75f));
+                g.fillRect(cx - barW * 0.5f, py, barW, 1.4f);
+            }
+            // Mirror bar below horizon
+            const float rH = juce::jmin(botY - baseY, colH * 0.36f);
+            juce::ColourGradient rg(col.withAlpha(0.18f), cx, baseY + 1.0f, col.withAlpha(0.0f), cx, baseY + rH + 1.0f, false);
+            g.setGradientFill(rg);
+            g.fillRect(cx - barW * 0.5f, baseY + 1.0f, barW, rH);
+        }
+
+        // Smooth rainbow ribbon wave across the EQ background
+        const int segs = 72;
+        for (int s = 0; s <= segs; ++s)
+        {
+            const float u = static_cast<float>(s) / static_cast<float>(segs);
+            const float fx = u * static_cast<float>(nBands - 1);
+            const int i0 = juce::jlimit(0, nBands - 1, static_cast<int>(fx));
+            const int i1 = juce::jlimit(0, nBands - 1, i0 + 1);
+            const float fr = fx - static_cast<float>(i0);
+            const float e = enabled ? (led_levels_[i0] * (1.0f - fr) + led_levels_[i1] * fr) : 0.02f;
+            const float swell = 0.55f + 0.45f * std::sin(u * 9.5f + animP);
+            const float h = (0.08f + e * 0.62f) * swell * maxUp;
+            const float px = leftX + u * spanX;
+            const float py = baseY - h;
+            const float ry = baseY + juce::jmin(botY - baseY, h * 0.45f);
+            if (s == 0) { waveMain.startNewSubPath(px, py); waveFill.startNewSubPath(px, baseY); reflFill.startNewSubPath(px, baseY); }
+            else waveMain.lineTo(px, py);
+            waveFill.lineTo(px, py);
+            reflFill.lineTo(px, ry);
+        }
+        waveFill.lineTo(rightX, baseY); waveFill.closeSubPath();
+        reflFill.lineTo(rightX, baseY); reflFill.closeSubPath();
+
+        juce::ColourGradient wGrad(juce::Colour(0x409b1cff), leftX, baseY, juce::Colour(0x401e78ff), rightX, baseY, false);
+        if (enabled) addStops(wGrad, 0.25f);
+        g.setGradientFill(wGrad); g.fillPath(waveFill);
+
+        juce::ColourGradient rGrad(juce::Colour(0x209b1cff), leftX, baseY, juce::Colour(0x201e78ff), rightX, baseY, false);
+        if (enabled) addStops(rGrad, 0.12f);
+        g.setGradientFill(rGrad); g.fillPath(reflFill);
+
+        juce::ColourGradient sGrad(juce::Colour(0x999b1cff), leftX, baseY, juce::Colour(0x991e78ff), rightX, baseY, false);
+        if (enabled) addStops(sGrad, 0.55f);
+        g.setGradientFill(sGrad);
+        g.strokePath(waveMain, juce::PathStrokeType(2.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(juce::Colours::white.withAlpha(enabled ? 0.55f : 0.15f));
+        g.strokePath(waveMain, juce::PathStrokeType(1.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
+    // 3. EQ Curve & Soft Fill floating cleanly ON TOP of the LED bars
+    Path path;
+    Colour line_colour = Colour(FXCOLOR(SliderTrack)).withAlpha(1.0f);
+    Colour gradient_colour_1 = Colour(FXCOLOR(EqStart)).withAlpha(0.22f);
+    Colour gradient_colour_2 = Colour(FXCOLOR(EqEnd)).withAlpha(0.0f);
+
+    if (!enabled)
+    {
+        line_colour = line_colour.withSaturation(0.0f);
+        gradient_colour_1 = gradient_colour_1.withSaturation(0.0f);
+        gradient_colour_2 = gradient_colour_2.withSaturation(0.0f);
+    }
+    else
+    {
+        updateTooltips(num_bands);
+    }
+
+    if (highlight_mode_)
+        gradient_colour_2 = gradient_colour_2.withSaturation(0.0f);
+
+    Path enabled_lines;
+    Path disabled_lines;
+
+    for (auto i = 0; i < static_cast<int>(band_boosts_.size()) - 1; i++)
+    {
+        auto y0 = static_cast<float>(band_boosts_[i]->getPositionOfValue(band_boosts_[i]->getValue()) + Y_MARGIN);
+        auto y1 = static_cast<float>(band_boosts_[i + 1]->getPositionOfValue(band_boosts_[i + 1]->getValue()) + Y_MARGIN);
+        auto x0 = static_cast<float>(band_boosts_[i]->getX() + band_boosts_[i]->getWidth() / 2);
+        auto x1 = static_cast<float>(band_boosts_[i + 1]->getX() + band_boosts_[i + 1]->getWidth() / 2);
+
+        auto& lines = (band_boosts_[i]->isEnabled() || band_boosts_[i + 1]->isEnabled()) ? enabled_lines : disabled_lines;
+        lines.addLineSegment(Line<float>(x0, y0, x1, y1), 1.5f);
+    }
+
+    if (!enabled_lines.isEmpty())
+    {
+        g.setColour(line_colour);
+        g.strokePath(enabled_lines, PathStrokeType(1.8f));
+    }
+
+    if (!disabled_lines.isEmpty())
+    {
+        g.setColour(line_colour.withSaturation(0.0f));
+        g.strokePath(disabled_lines, PathStrokeType(1.2f));
+    }
+
+    if (band_boosts_.size() > 1)
+    {
+        for (auto i = 0; i < band_boosts_.size(); i++)
+        {
+            auto x = static_cast<float>(band_boosts_[i]->getX() + band_boosts_[i]->getWidth() / 2);
+            auto y = static_cast<float>(band_boosts_[i]->getPositionOfValue(band_boosts_[i]->getValue()) + Y_MARGIN);
+            if (i == 0)
+                path.startNewSubPath(Point<float>(x, static_cast<float>(band_boosts_[i]->getBottom() - FxTheme::SLIDER_THUMB_RADIUS)));
+            path.lineTo(x, y);
+            if (i == band_boosts_.size() - 1)
+                path.lineTo(x, static_cast<float>(band_boosts_[i]->getBottom() - FxTheme::SLIDER_THUMB_RADIUS));
+        }
+        path.closeSubPath();
+
+        auto gradient = ColourGradient(gradient_colour_1, 0, static_cast<float>(band_boosts_[1]->getY()),
+                                       gradient_colour_2, 0, static_cast<float>(band_boosts_[1]->getBottom()), false);
+        g.setFillType(FillType(gradient));
+        g.fillPath(path);
+    }
+}
+
+FxEqualizer::FxEqSlider::FxEqSlider(int band, float)
+{
+    band_ = band;
+    setMouseCursor(MouseCursor::PointingHandCursor);
+    auto& theme = dynamic_cast<FxTheme&>(getLookAndFeel());
+    gain_label_.setFont(theme.getSmallFont().withHeight(LABEL_HEIGHT));
+    gain_label_.setJustificationType(Justification::centred);
+    gain_label_.setInterceptsMouseClicks(false, false);
+    addChildComponent(gain_label_);
+    setWantsKeyboardFocus(true);
+}
+
+void FxEqualizer::FxEqSlider::setGainValue(float value)
+{
+    setValue(value, NotificationType::dontSendNotification);
+    auto text = String::formatted(value == 0.0 ? "%.0f" : "%+.0f", value);
+    gain_label_.setText(text, NotificationType::dontSendNotification);
+    auto y = getPositionOfValue(value) - (FxTheme::SLIDER_THUMB_RADIUS * 3);
+    gain_label_.setBounds(gain_label_.getBounds().withY(static_cast<int>(y)));
+}
+
+void FxEqualizer::FxEqSlider::showValue(bool show)
+{
+    gain_label_.setVisible(show && isEnabled());
+}
+
+void FxEqualizer::FxEqSlider::enablementChanged()
+{
+    setMouseCursor(isEnabled() ? MouseCursor::PointingHandCursor : MouseCursor::NormalCursor);
+}
+
+void FxEqualizer::FxEqSlider::resized()
+{
+    Slider::resized();
+    gain_label_.setBounds(gain_label_.getX(), gain_label_.getY(), getWidth(), LABEL_HEIGHT);
+}
+
+void FxEqualizer::FxEqSlider::valueChanged()
+{
+    auto value = getValue();
+    if (value != FxController::getInstance().getEqBandBoostCut(band_))
+    {
+        FxController::getInstance().setEqBandBoostCut(band_, static_cast<float>(value));
+        auto text = String::formatted(value == 0.0 ? "%.0f" : "%+.0f", value);
+        gain_label_.setText(text, NotificationType::dontSendNotification);
+        auto y = getPositionOfValue(value) - (FxTheme::SLIDER_THUMB_RADIUS * 3);
+        gain_label_.setBounds(gain_label_.getBounds().withY(static_cast<int>(y)));
+    }
+}
+
+bool FxEqualizer::FxEqSlider::keyPressed(const KeyPress& key)
+{
+    if (isEnabled())
+    {
+        if (key.isKeyCode(KeyPress::upKey)) { setValue(getValue() + getInterval()); return true; }
+        if (key.isKeyCode(KeyPress::downKey)) { setValue(getValue() - getInterval()); return true; }
+    }
+    return false;
+}
+
+void FxEqualizer::FxEqSlider::mouseDown(const juce::MouseEvent& event)
+{
+    if (event.mods.isRightButtonDown() || event.getNumberOfClicks() >= 2)
+        setValue(0.0, juce::NotificationType::sendNotification);
+    else
+        juce::Slider::mouseDown(event);
+}
+
+FxEqualizer::FxBandCenterFreqSlider::FxBandCenterFreqSlider(int band, Label& freq_label)
+    : Slider(Slider::SliderStyle::Rotary, Slider::TextEntryBoxPosition::NoTextBox), freq_label_(freq_label), band_(band)
+{
+    setMouseCursor(MouseCursor::PointingHandCursor);
+    setWantsKeyboardFocus(true);
+}
+
+void FxEqualizer::FxBandCenterFreqSlider::setFrequency(float value)
+{
+    setValue(value, NotificationType::dontSendNotification);
+    String text;
+    if (value > 0)
+    {
+        int nBands = FxController::getInstance().getNumEqBands();
+        if (nBands >= 15)
+        {
+            if (value >= 10000) text = String::formatted("%.0f\nk", value / 1000.0f);
+            else if (value >= 1000) text = String::formatted("%.1f\nk", value / 1000.0f);
+            else text = String::formatted("%.0f", value);
+        }
+        else
+        {
+            if (value > 1000) text = String::formatted("%.2f kHz", value / 1000.0f);
+            else text = String::formatted("%.0f Hz", value);
+        }
+        freq_label_.setText(text, NotificationType::dontSendNotification);
+    }
+}
+
+void FxEqualizer::FxBandCenterFreqSlider::enablementChanged()
+{
+    setMouseCursor(isEnabled() ? MouseCursor::PointingHandCursor : MouseCursor::NormalCursor);
+}
+
+void FxEqualizer::FxBandCenterFreqSlider::valueChanged()
+{
+    auto freq = static_cast<float>(getValue());
+    if (freq != FxController::getInstance().getEqBandFrequency(band_))
+    {
+        FxController::getInstance().setEqBandFrequency(band_, freq);
+        setFrequency(freq);
+    }
+}
+
+bool FxEqualizer::FxBandCenterFreqSlider::keyPressed(const KeyPress& key)
+{
+    if (isEnabled())
+    {
+        if (key.isKeyCode(KeyPress::upKey)) { setValue(getValue() + getInterval()); return true; }
+        if (key.isKeyCode(KeyPress::downKey)) { setValue(getValue() - getInterval()); return true; }
+    }
+    return false;
+}
+
+void FxEqualizer::FxBandCenterFreqSlider::mouseDown(const juce::MouseEvent& event)
+{
+    int nBands = FxController::getInstance().getNumEqBands();
+    if (nBands >= 15) return;
+    if (event.mods.isRightButtonDown() || event.getNumberOfClicks() >= 2)
+        resetToDefaultFrequency();
+    else
+        juce::Slider::mouseDown(event);
+}
+
+void FxEqualizer::FxBandCenterFreqSlider::resetToDefaultFrequency()
+{
+    int nBands = FxController::getInstance().getNumEqBands();
+    float default_freq;
+    if (FxController::getInstance().getDefaultEqBandFrequency(band_, &default_freq))
+    {
+        setValue(default_freq, juce::NotificationType::sendNotification);
+    }
+    else if (nBands > 1)
+    {
+        float min_freq = 20;
+        float max_freq = 20000;
+        int f = static_cast<int>(min_freq * std::pow((max_freq / min_freq), (static_cast<float>(band_) / (nBands - 1))));
+        setValue(f, juce::NotificationType::sendNotification);
+    }
+}
+
+===== fxsound\Source\GUI\FxWindow.cpp =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <JuceHeader.h>
+#include "FxWindow.h"
+#include "FxController.h"
+
+//==============================================================================
+FxWindow::FxWindow(String name) : title_bar_(name), content_(nullptr)
+{
+    setLookAndFeel(&LookAndFeel::getDefaultLookAndFeel());
+
+	setSize(64, 64);
+
+	title_bar_.setSize(64, FxTheme::TITLE_BAR_HEIGHT - 1);
+	addAndMakeVisible(title_bar_);
+
+    draw_shadow_ = true;
+    shadow_width_ = SHADOW_WIDTH;
+}
+
+FxWindow::~FxWindow()
+{
+	setLookAndFeel(nullptr);
+}
+
+#if FX_JUCE_HAS_CREATE_DESKTOP_WINDOW
+void FxWindow::createDesktopWindow(const DesktopWindowOptions& options)
+{
+	Component::createDesktopWindow(options);
+
+	// The peer only exists once the window is on the desktop
+	FxController::getInstance().setRenderingEngine(*this);
+}
+#else
+void FxWindow::addToDesktop(int window_style_flags, void* native_window_to_attach_to)
+{
+	Component::addToDesktop(window_style_flags, native_window_to_attach_to);
+
+	// The peer only exists once the window is on the desktop
+	FxController::getInstance().setRenderingEngine(*this);
+}
+#endif
+
+void FxWindow::setContent(Component* content)
+{
+	int x = -1;
+	int y = -1;
+
+	if (content_ != nullptr && content_ != content)
+	{
+		if (content->getWidth() > content_->getWidth())
+		{
+			x = getX() - (content->getWidth() - content_->getWidth()) / 2;
+		}
+		else
+		{
+			x = getX() + (content_->getWidth() - content->getWidth()) / 2;
+		}
+
+		if (content->getHeight() > content_->getHeight())
+		{
+			y = getY() - (content->getHeight() - content_->getHeight()) / 2;
+		}
+		else
+		{
+			y = getY() + (content_->getHeight() - content->getHeight()) / 2;
+		}
+	}
+
+	if (content != content_)
+	{
+		removeChildComponent(content_);
+		content_ = content;
+		addAndMakeVisible(content);
+	}
+
+	content_->setBounds(shadow_width_, title_bar_.getBottom() + 1, content_->getWidth(), content_->getHeight());
+	if (x >= 0 && y >= 0)
+	{
+		setBounds(x-shadow_width_, y-shadow_width_, content_->getWidth() + shadow_width_*2, content_->getHeight() + title_bar_.getHeight() + FxTheme::WINDOW_CORNER_RADIUS + shadow_width_*2);
+	}
+	else
+	{
+		setSize(content_->getWidth() + shadow_width_*2, content_->getHeight() + title_bar_.getHeight() + FxTheme::WINDOW_CORNER_RADIUS + shadow_width_*2);
+	}
+}
+
+void FxWindow::startLogoAnimation()
+{
+	title_bar_.startLogoAnimation();
+}
+
+void FxWindow::stopLogoAnimation()
+{
+	title_bar_.stopLogoAnimation();
+}
+
+void FxWindow::addToolbarButton(Button* toolbarButton, bool right_aligned)
+{
+	title_bar_.addToolbarButton(toolbarButton, right_aligned);
+}
+
+void FxWindow::enableShadow(bool enable)
+{
+    draw_shadow_ = enable;
+    if (enable)
+    {
+        shadow_width_ = SHADOW_WIDTH;
+    }
+    else
+    {
+        shadow_width_ = 0;
+    }
+}
+
+bool FxWindow::isShadowEnabled()
+{
+    return draw_shadow_;
+}
+
+void FxWindow::paint(Graphics& g)
+{
+	auto& theme = dynamic_cast<FxTheme&>(getLookAndFeel());
+
+    if (draw_shadow_ && shadow_width_ != 0)
+    {
+        DropShadow shadow;
+        Path path;
+        path.addRoundedRectangle(juce::Rectangle<int>(shadow_width_, shadow_width_, getWidth() - shadow_width_ * 2, getHeight() - shadow_width_ * 2), (float)FxTheme::WINDOW_CORNER_RADIUS);
+        shadow.radius = shadow_width_;
+        shadow.drawForPath(g, path);
+    }
+    
+	g.setFillType(FillType(theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::windowBackground)));
+    if (isOpaque())
+    {       
+        g.fillRect((float)shadow_width_, (float)shadow_width_, (float)getWidth() - shadow_width_*2, (float)getHeight() - shadow_width_*2);
+    }
+    else
+    {
+        g.fillRoundedRectangle((float)shadow_width_, (float)shadow_width_, (float)getWidth() - shadow_width_ * 2, (float)getHeight() - shadow_width_ * 2, (float)FxTheme::WINDOW_CORNER_RADIUS);        
+    }
+
+	g.setColour(Colour(FXCOLOR(ControlBackground)).withAlpha(1.0f));
+	g.drawLine((float)shadow_width_, (float)title_bar_.getBottom(), (float)getWidth() - shadow_width_*2, (float)title_bar_.getBottom());
+}
+
+void FxWindow::resized()
+{
+	title_bar_.setBounds(FxTheme::WINDOW_CORNER_RADIUS + shadow_width_, shadow_width_, getWidth() - FxTheme::WINDOW_CORNER_RADIUS*2 - shadow_width_*2, title_bar_.getHeight());
+	if (content_ != nullptr)
+	{
+		content_->setBounds(shadow_width_, title_bar_.getBottom() + 1, content_->getWidth(), content_->getHeight());
+	}
+}
+
+void FxWindow::CloseButton::paintButton(Graphics& g, bool, bool)
+{
+	auto& theme = dynamic_cast<LookAndFeel_V4&>(getLookAndFeel());
+	g.fillAll(theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::windowBackground));
+
+	auto rect = Justification(Justification::centred)
+		.appliedToRectangle(juce::Rectangle<int>(getHeight(), getHeight()), getLocalBounds())
+		.toFloat();
+
+	Path shape;
+	shape.addLineSegment({ 0.0f, 0.0f, 1.0f, 1.0f }, 0.08f);
+	shape.addLineSegment({ 1.0f, 0.0f, 0.0f, 1.0f }, 0.08f);
+
+	g.setColour(Colour(FXCOLOR(ImageButton)).withAlpha(1.0f));
+	g.fillPath(shape, shape.getTransformToScaleToFit(rect, true));
+}
+
+FxWindow::TitleBar::TitleBar(String name)
+{
+	name_ = name;
+	dragging_ = false;
+
+	addChildComponent(title_);
+
+	updateLogo();
+	if (animation_icon_.get() != nullptr)
+	{
+		animation_icon_->setAlpha(0.0f);
+	}
+
+	setFocusContainerType(FocusContainerType::keyboardFocusContainer);
+
+	close_button_.setMouseCursor(MouseCursor::PointingHandCursor);
+	close_button_.setSize(CLOSE_BUTTON_WIDTH, CLOSE_BUTTON_WIDTH);
+	addAndMakeVisible(close_button_);
+	close_button_.addListener(this);
+}
+
+void FxWindow::TitleBar::startLogoAnimation()
+{
+	if (animation_icon_.get() != nullptr)
+	{
+		Desktop::getInstance().getAnimator().fadeOut(icon_.get(), 600);
+		Desktop::getInstance().getAnimator().fadeIn(animation_icon_.get(), 600);
+	}
+}
+void FxWindow::TitleBar::stopLogoAnimation()
+{
+	if (animation_icon_.get() != nullptr)
+	{
+		Desktop::getInstance().getAnimator().fadeOut(animation_icon_.get(), 600);
+		Desktop::getInstance().getAnimator().fadeIn(icon_.get(), 600);
+	}
+}
+
+void FxWindow::TitleBar::addToolbarButton(Button* toolbarButton, bool right_aligned)
+{
+	if (toolbarButton != nullptr)
+	{
+		// If translated text is added to the text button in the toolbar, it doesn't change on language change
+		// So, the text button is added to the toolbar with button name in English and then button text is translated from button name
+		// On repaint, the translated button text is updated
+		if (TextButton* text_button = dynamic_cast<TextButton*>(toolbarButton))
+		{
+			if (const auto& text = text_button->getName() ; text.isNotEmpty())
+			{
+				text_button->setButtonText(TRANS(text));
+			}
+		}
+
+		if (!getWantsKeyboardFocus())
+		{
+			setWantsKeyboardFocus(true);
+		}
+
+		toolbar_buttons_.push_back({ toolbarButton, right_aligned });
+		addAndMakeVisible(toolbarButton);
+	}
+}
+
+void FxWindow::TitleBar::paint(Graphics& g)
+{
+	auto& theme = dynamic_cast<FxTheme&>(getLookAndFeel());
+	g.fillAll(theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::windowBackground));
+
+    title_.setText(TRANS(name_), NotificationType::dontSendNotification);
+    auto font = theme.getNormalFont();
+    title_.setFont(font);
+#if JUCE_MAJOR_VERSION >= 8
+    title_.setSize(static_cast<int>(GlyphArrangement::getStringWidth(font, TRANS(name_)) * 2), static_cast<int>(font.getHeight()));
+#else
+    title_.setSize(font.getStringWidth(TRANS(name_)) * 2, (int)font.getHeight());
+#endif
+
+	for (auto& item : toolbar_buttons_)
+	{
+		Button* button = item.first;
+
+		if (TextButton* text_button = dynamic_cast<TextButton*>(button))
+		{
+			if (const auto& text = text_button->getName() ; text.isNotEmpty())
+			{
+				text_button->setButtonText(TRANS(text));
+			}
+		}
+	}
+}
+
+void FxWindow::TitleBar::resized()
+{
+	RectanglePlacement right_placement = { RectanglePlacement::xRight | RectanglePlacement::yMid | RectanglePlacement::doNotResize };
+	close_button_.setBounds(right_placement.appliedTo(close_button_.getLocalBounds(), getLocalBounds()));
+	RectanglePlacement left_placement = { RectanglePlacement::xLeft | RectanglePlacement::yMid | RectanglePlacement::doNotResize };
+	
+	if (!title_.isVisible())
+	{
+		auto bounds = juce::Rectangle<int>(0, 0, ICON_WIDTH, ICON_HEIGHT);
+		RectanglePlacement icon_placement = { RectanglePlacement::xLeft | RectanglePlacement::yTop | RectanglePlacement::doNotResize };
+
+		icon_->setBounds(icon_placement.appliedTo(bounds, getLocalBounds()));
+		if (animation_icon_.get() != nullptr)
+		{
+			animation_icon_->setBounds(icon_placement.appliedTo(bounds, getLocalBounds()));
+		}
+	}
+	else
+	{
+		auto width = (ICON_HEIGHT - 1)*icon_->getWidth() / icon_->getHeight();
+		auto bounds = juce::Rectangle<int>(0, 0, width, ICON_HEIGHT - 1);
+		icon_->setBounds(bounds);
+		title_.setBounds(left_placement.appliedTo(title_.getLocalBounds(), getLocalBounds()).withX(width + 2));
+	}
+
+	if (!toolbar_buttons_.empty())
+	{
+		int x_right = close_button_.getWidth() + 20;
+		int x_left = icon_->getWidth() + 15;
+
+		for (auto& item : toolbar_buttons_)
+		{
+			auto* button = item.first;
+			auto right_aligned = item.second;
+
+			if (right_aligned)
+			{
+				auto destBounds = getLocalBounds().reduced(x_right, 0);
+				button->setBounds(right_placement.appliedTo(button->getLocalBounds(), destBounds));
+				x_right += button->getWidth() + 20;
+			}
+			else
+			{
+				auto destBounds = getLocalBounds().reduced(x_left, 0);
+				button->setBounds(left_placement.appliedTo(button->getLocalBounds(), destBounds));
+				x_left += button->getWidth() + 20;
+			}
+		}
+	}
+}
+
+void FxWindow::TitleBar::lookAndFeelChanged()
+{
+	auto icon_alpha = icon_->getAlpha();
+	float animation_icon_alpha = 0.0f;
+	if (animation_icon_.get() != nullptr)
+	{
+		animation_icon_alpha = animation_icon_->getAlpha();
+	}
+
+	updateLogo();
+
+	icon_->setAlpha(icon_alpha);
+	if (animation_icon_.get() != nullptr)
+	{
+		animation_icon_->setAlpha(animation_icon_alpha);
+	}
+}
+
+void FxWindow::TitleBar::buttonClicked(Button* button)
+{
+	if (button == &close_button_)
+	{
+		auto parent = dynamic_cast<FxWindow*>(getParentComponent());
+		parent->closeButtonPressed();
+	}
+}
+
+void FxWindow::TitleBar::mouseDown(const MouseEvent& e)
+{
+	dragging_ = true;
+	auto parent = dynamic_cast<FxWindow*>(getParentComponent());
+	dragger_.startDraggingComponent(parent, e);
+}
+
+void FxWindow::TitleBar::mouseDrag(const MouseEvent& e)
+{
+	if (dragging_)
+	{
+		auto parent = dynamic_cast<FxWindow*>(getParentComponent());
+		dragger_.dragComponent(parent, e, nullptr);
+	}
+}
+
+void FxWindow::TitleBar::mouseUp(const MouseEvent&)
+{
+	dragging_ = false;
+}
+
+void FxWindow::TitleBar::updateLogo()
+{
+	if (name_.isEmpty())
+	{
+		icon_.reset(Drawable::createFromImageData(FXIMAGE(DefaultLogo), FXIMAGESIZE(DefaultLogo)));
+		icon_->setTransformToFit(juce::Rectangle<float>(0, (float)(FxTheme::TITLE_BAR_HEIGHT - ICON_HEIGHT) / 2, (float)ICON_WIDTH, (float)ICON_HEIGHT),
+			{ RectanglePlacement::xLeft | RectanglePlacement::yMid });
+
+		animation_icon_.reset(Drawable::createFromImageData(FXIMAGE(HighlightedLogo), FXIMAGESIZE(HighlightedLogo)));
+		animation_icon_->setTransformToFit(juce::Rectangle<float>(0, (float)(FxTheme::TITLE_BAR_HEIGHT - ICON_HEIGHT) / 2, (float)ICON_WIDTH, (float)ICON_HEIGHT),
+			{ RectanglePlacement::xLeft | RectanglePlacement::yMid });
+	}
+	else
+	{
+		icon_.reset(Drawable::createFromImageData(FXIMAGE(IconLogo), FXIMAGESIZE(IconLogo)));
+		auto width = (ICON_HEIGHT - 1) * icon_->getWidth() / icon_->getHeight();
+		icon_->setTransformToFit(juce::Rectangle<float>(0, (float)(FxTheme::TITLE_BAR_HEIGHT - ICON_HEIGHT - 1) / 2, (float)width, (float)ICON_HEIGHT - 1),
+			{ RectanglePlacement::xLeft | RectanglePlacement::yMid });
+
+		auto& theme = dynamic_cast<FxTheme&>(LookAndFeel::getDefaultLookAndFeel());
+		auto font = theme.getNormalFont();
+
+		title_.setText(name_, NotificationType::dontSendNotification);
+		title_.setColour(Label::ColourIds::textColourId, theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::highlightedText));
+		title_.setFont(font);
+		title_.setJustificationType(Justification::centredLeft);
+#if JUCE_MAJOR_VERSION >= 8
+		title_.setSize(static_cast<int>(GlyphArrangement::getStringWidth(font, name_) * 2), static_cast<int>(font.getHeight()));
+#else
+		title_.setSize(font.getStringWidth(name_) * 2, (int)font.getHeight());
+#endif
+		title_.setVisible(true);
+	}
+
+	addAndMakeVisible(icon_.get());
+	if (animation_icon_.get() != nullptr)
+	{
+		addAndMakeVisible(animation_icon_.get());
+	}
+}

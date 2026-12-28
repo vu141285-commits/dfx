@@ -1,0 +1,5992 @@
+
+
+===== dsp\include\DfxDsp.h =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+Contributors:
+	www.theremino.com (2025)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/*
+*  Public defines for the DfxDsp class
+*/
+#ifndef _DFX_DSP_H_
+#define _DFX_DSP_H_
+
+#include <string>
+
+struct DfxPreset {
+	std::wstring full_path;
+	std::wstring name;
+};
+
+class DfxDspPrivate;
+class DfxDsp
+{
+public:
+	enum Effect { Fidelity = 0, Ambience = 1, Surround = 2, DynamicBoost = 3, Bass = 4, NumEffects = 5 };
+
+	DfxDsp();
+	~DfxDsp();
+
+	int setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits);
+	int processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers);
+	int loadPreset(std::wstring preset_file_full_path);
+	int savePreset(std::wstring preset_name, std::wstring preset_file_full_path);
+	int exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path);
+	void eqOn(bool on);
+	int getNumEqBands();
+	float getBalance();
+	void setBalance(float gain_db);
+	float getNormalization();
+	void setNormalization(float gain_db);
+	float getVolumeLeveling();
+	void setVolumeLeveling(float gain_db);
+	float getMasterGain();
+	void setMasterGain(float gain_db);
+	float getFilterQ();
+	void setFilterQ(float q_multiplier);
+	void setNumBands(int num_bands);
+    float getEqBandFrequency(int band_num);
+    void setEqBandFrequency(int band_num, float freq);
+    void getEqBandFrequencyRange(int band_num, float* min_freq, float* max_freq);
+    bool getDefaultEqBandFrequency(int band_num, float* freq);
+	float getEqBandBoostCut(int band_num);
+	void setEqBandBoostCut(int band_num, float boost);
+	void powerOn(bool on);
+	bool isPowerOn();
+	float getEffectValue(Effect effect);
+	void setEffectValue(Effect effect, float value);
+	DfxPreset getPresetInfo(std::wstring preset_file_full_path);
+	unsigned long getTotalAudioProcessedTime();
+	void resetTotalAudioProcessedTime();
+    void getSpectrumBandValues(float* rp_band_values, int i_array_size);
+
+private:
+	DfxDspPrivate *data_;
+};
+
+#endif
+
+
+===== dsp\DfxDsp.cpp =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+
+Contributors:
+	www.theremino.com (2025)
+	
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+#include "DfxDsp.h"
+#include "u_DfxDsp.h"
+
+// === [YMusic EQ Studio Hook] Live L/R Swap, Balance & 3D/8D Spatial Orbit ===
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <algorithm>
+
+namespace ym_fx {
+  struct Config {
+    bool swap_lr = false;
+    float balance = 0.0f;       // -1..+1
+    bool spatial_enabled = false;
+    bool auto_orbit = true;
+    float orbit_speed = 0.14f;  // rev/sec
+    float manual_angle = 0.0f;  // degrees -180..+180
+    float room_width = 1.25f;   // 1.0..1.6 M/S stereo width
+  };
+
+  static Config g_cfg;
+  static int g_bps = 16;
+  static int g_nch = 2;
+  static int g_srate = 48000;
+  static ULONGLONG g_last_poll_ms = 0;
+  static double g_phase_rad = 0.0;
+
+  static inline float clampf(float v, float lo, float hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+  }
+
+  static void pollConfig() {
+    ULONGLONG now = GetTickCount64();
+    if (g_last_poll_ms != 0 && (now - g_last_poll_ms) < 50) return;
+    g_last_poll_ms = now;
+
+    wchar_t appData[MAX_PATH] = {0};
+    DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+
+    wchar_t iniPath[MAX_PATH] = {0};
+    swprintf_s(iniPath, L"%s\\FxSound\\ymusic_dsp.ini", appData);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, iniPath, L"r") != 0 || !f) return;
+
+    char line[256];
+    Config next = g_cfg;
+    while (fgets(line, sizeof(line), f)) {
+      if (line[0] == '#' || line[0] == ';' || line[0] == '\r' || line[0] == '\n') continue;
+      char* eq = strchr(line, '=');
+      if (!eq) continue;
+      *eq = '\0';
+      const char* k = line;
+      const char* v = eq + 1;
+      if (strcmp(k, "swap_lr") == 0) next.swap_lr = atoi(v) != 0;
+      else if (strcmp(k, "balance") == 0) next.balance = clampf((float)atof(v), -1.0f, 1.0f);
+      else if (strcmp(k, "spatial_enabled") == 0) next.spatial_enabled = atoi(v) != 0;
+      else if (strcmp(k, "auto_orbit") == 0) next.auto_orbit = atoi(v) != 0;
+      else if (strcmp(k, "orbit_speed") == 0) next.orbit_speed = clampf((float)atof(v), 0.02f, 0.6f);
+      else if (strcmp(k, "manual_angle") == 0) next.manual_angle = clampf((float)atof(v), -180.0f, 180.0f);
+      else if (strcmp(k, "room_width") == 0) next.room_width = clampf((float)atof(v), 1.0f, 1.7f);
+    }
+    fclose(f);
+    g_cfg = next;
+  }
+
+  static void applyStereoFloat(short int* samples, int frames) {
+    if (!samples || frames <= 0 || g_nch < 2) return;
+    pollConfig();
+
+    const bool needSwap = g_cfg.swap_lr;
+    const bool needBal  = std::fabs(g_cfg.balance) >= 0.01f;
+    const bool need3d   = g_cfg.spatial_enabled;
+    if (!needSwap && !needBal && !need3d) return;
+
+    float* buf = reinterpret_cast<float*>(samples);
+    const int stride = g_nch;
+    const float balL = g_cfg.balance > 0.0f ? (1.0f - g_cfg.balance) : 1.0f;
+    const float balR = g_cfg.balance < 0.0f ? (1.0f + g_cfg.balance) : 1.0f;
+    const double twoPi = 6.283185307179586;
+    const double stepRad = (g_srate > 0 ? (twoPi * g_cfg.orbit_speed) / g_srate : 0.0);
+    const float width = g_cfg.room_width;
+
+    for (int i = 0; i < frames; ++i) {
+      float l = buf[i * stride];
+      float r = buf[i * stride + 1];
+
+      if (needSwap) { float tmp = l; l = r; r = tmp; }
+      if (needBal) { l *= balL; r *= balR; }
+
+      if (need3d) {
+        // 1) M/S stereo width expansion
+        float mid  = 0.5f * (l + r);
+        float side = 0.5f * (l - r) * width;
+        l = mid + side;
+        r = mid - side;
+
+        // 2) Smooth equal-power 3D/8D panning matching radar orientation
+        double rad = g_cfg.auto_orbit ? g_phase_rad : (g_cfg.manual_angle * twoPi / 360.0);
+        float pan = (float)std::sin(rad); // -1 Left .. +1 Right
+        float ang = (pan + 1.0f) * 0.785398163397f;
+        float gL = std::cos(ang) * 1.12f;
+        float gR = std::sin(ang) * 1.12f;
+        l *= gL;
+        r *= gR;
+        if (g_cfg.auto_orbit) {
+          g_phase_rad += stepRad;
+          if (g_phase_rad >= twoPi) g_phase_rad -= twoPi;
+        }
+      }
+
+      buf[i * stride]     = clampf(l, -0.99f, 0.99f);
+      buf[i * stride + 1] = clampf(r, -0.99f, 0.99f);
+    }
+  }
+} // namespace ym_fx
+// === [/YMusic EQ Studio Hook] ===
+
+DfxDsp::DfxDsp()
+{
+	data_ = new DfxDspPrivate();
+}
+
+
+DfxDsp::~DfxDsp()
+{
+	delete data_;
+}
+
+void DfxDsp::powerOn(bool on)
+{
+	data_->powerOn(on);
+}
+
+bool DfxDsp::isPowerOn()
+{
+	return data_->isPowerOn();
+}
+
+float DfxDsp::getEffectValue(Effect effect)
+{
+	return data_->getEffectValue(effect);
+}
+
+void DfxDsp::setEffectValue(Effect effect, float value)
+{
+	data_->setEffectValue(effect, value);
+}
+
+int DfxDsp::loadPreset(std::wstring preset_file_full_path)
+{
+	return data_->loadPreset(preset_file_full_path);
+}
+
+int DfxDsp::savePreset(std::wstring preset_name, std::wstring preset_file_full_path)
+{
+	return data_->savePreset(preset_name, preset_file_full_path);
+}
+
+int DfxDsp::exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path)
+{
+	return data_->exportPreset(preset_source_file_full_path, preset_name, preset_export_path);
+}
+
+void DfxDsp::eqOn(bool on)
+{
+	data_->eqOn(on);
+}
+
+int DfxDsp::getNumEqBands()
+{
+	return data_->getNumEqBands();
+}
+
+DfxPreset DfxDsp::getPresetInfo(std::wstring preset_file_full_path)
+{
+	return data_->getPresetInfo(preset_file_full_path);
+}
+
+unsigned long DfxDsp::getTotalAudioProcessedTime()
+{
+	return data_->getTotalAudioProcessedTime();
+}
+
+void DfxDsp::resetTotalAudioProcessedTime()
+{
+	data_->resetTotalAudioProcessedTime();
+}
+
+int DfxDsp::setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits)
+{
+	if (data_->being_destroyed_)
+	{
+		return OKAY;
+	} else
+	{
+		ym_fx::g_bps = i_bps;
+ym_fx::g_nch = i_nch;
+ym_fx::g_srate = i_srate;
+return data_->setSignalFormat(i_bps, i_nch, i_srate, i_valid_bits);
+	}
+}
+
+int DfxDsp::processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers)
+{
+	if (data_->being_destroyed_)
+	{
+		return OKAY;
+	}
+	else
+	{
+		int ym_ret = data_->processAudio(si_input_samples, si_output_samples, i_num_sample_sets, i_check_for_duplicate_buffers);
+ym_fx::applyStereoFloat(si_output_samples, i_num_sample_sets);
+return ym_ret;
+	}
+}
+
+float DfxDsp::getBalance()
+{
+	return data_->getBalance();
+}
+
+void DfxDsp::setBalance(float gain_db)
+{
+	data_->setBalance(gain_db);
+}
+
+float DfxDsp::getNormalization()
+{
+	return data_->getNormalization();
+}
+
+void DfxDsp::setNormalization(float gain_db)
+{
+	data_->setNormalization(gain_db);
+}
+
+float DfxDsp::getVolumeLeveling()
+{
+	return data_->getVolumeLeveling();
+}
+
+void DfxDsp::setVolumeLeveling(float gain_db)
+{
+	data_->setVolumeLeveling(gain_db);
+}
+
+float DfxDsp::getMasterGain()
+{
+	return data_->getMasterGain();
+}
+
+void DfxDsp::setMasterGain(float gain_db)
+{
+	data_->setMasterGain(gain_db);
+}
+
+float DfxDsp::getFilterQ()
+{
+	return data_->getFilterQ();
+}
+
+void DfxDsp::setFilterQ(float q_multiplier)
+{
+	data_->setFilterQ(q_multiplier);
+}
+
+void DfxDsp::setNumBands(int num_bands)
+{
+	data_->setNumBands(num_bands);
+}
+
+float DfxDsp::getEqBandFrequency(int band_num)
+{
+	return data_->getEqBandFrequency(band_num);
+}
+
+void DfxDsp::setEqBandFrequency(int band_num, float freq)
+{
+    data_->setEqBandFrequency(band_num, freq);
+}
+
+void DfxDsp::getEqBandFrequencyRange(int band_num, float* min_freq, float* max_freq)
+{
+    data_->getEqBandFrequencyRange(band_num, min_freq, max_freq);
+}
+
+bool DfxDsp::getDefaultEqBandFrequency(int band_num, float* freq)
+{
+    return data_->getDefaultEqBandFrequency(band_num, freq);
+}
+
+float DfxDsp::getEqBandBoostCut(int band_num)
+{
+	return data_->getEqBandBoostCut(band_num);
+}
+
+void DfxDsp::setEqBandBoostCut(int band_num, float boost)
+{
+	data_->setEqBandBoostCut(band_num, boost);
+}
+
+void DfxDsp::getSpectrumBandValues(float* rp_band_values, int i_array_size)
+{
+    data_->getSpectrumBandValues(rp_band_values, i_array_size);
+}
+
+
+
+===== dsp\ptutil\dfxp\dfxpProcess.cpp =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/* dfxpProcess.cpp */
+
+#include "codedefs.h"
+
+#include <windows.h>
+#include <stdio.h>
+#include <time.h>
+
+#include "u_dfxp.h" 
+#include "dfxp.h"
+#include "mth.h"
+#include "realSample.h"
+#include "spectrum.h"
+#include "com.h"
+#include "DfxSdk.h"
+
+extern "C" {
+#include "comSftwr.h"
+}
+
+/*
+ * FUNCTION: dfxpBeginProcess() 
+ * DESCRIPTION:
+ *   Begin the processing of a signal.  This function is called
+ *   to inform the processing module that either the samp_freq, 
+ *   bit_per_sample, or num_channels has changed.
+ */
+int dfxpBeginProcess(PT_HANDLE *hp_dfxp, int i_bits_per_sample, int i_num_channels, int i_sample_rate)
+{
+	struct dfxpHdlType *cast_handle;
+
+	cast_handle = (struct dfxpHdlType *)(hp_dfxp);
+
+	if (cast_handle == NULL)
+		return(OKAY);
+ 
+	realtype r_sample_rate;
+	int sampling_rate_changed;
+	int bits_per_sample_changed;
+	int num_channels_changed;
+   
+	if (!(cast_handle->fully_initialized))
+		return(NOT_OKAY);
+
+	if (cast_handle->trace.mode)
+	{
+		swprintf(cast_handle->wcp_msg1, L"dfxpBeginProcess: Entered: bps = %d, nch = %d, samp_rate = %d",
+			     i_bits_per_sample, i_num_channels, i_sample_rate);
+	   (cast_handle->slout1)->Message_Wide(FIRST_LINE, cast_handle->wcp_msg1);
+   }
+
+	/* Convert the sampling frequency to a real */
+	r_sample_rate = (realtype)i_sample_rate;
+
+	/* Check if the sampling rate has changed */
+	if (r_sample_rate != cast_handle->sampling_freq)
+	   sampling_rate_changed = IS_TRUE;
+	else
+	   sampling_rate_changed = IS_FALSE;
+
+	/* Check if num channels changed */
+	if (i_num_channels != cast_handle->num_channels_in)
+		num_channels_changed = IS_TRUE;
+	else
+		num_channels_changed = IS_FALSE;
+
+	/* Check if bits per sample changed */
+	if (i_bits_per_sample != cast_handle->bits_per_sample)
+      bits_per_sample_changed = IS_TRUE;
+	else
+      bits_per_sample_changed = IS_FALSE;
+
+	/* Reset the stored signal info */
+	cast_handle->bits_per_sample = i_bits_per_sample;
+	cast_handle->valid_bits = i_bits_per_sample;
+   cast_handle->num_channels_in = i_num_channels;
+   cast_handle->num_channels_out = i_num_channels;
+	cast_handle->sampling_freq = r_sample_rate; //Actual sampling rate of the data
+	cast_handle->internal_sampling_freq = r_sample_rate; //Sampling rate used internally for processing
+	cast_handle->sampling_period = (realtype)1.0/(cast_handle->sampling_freq);
+	cast_handle->internal_sampling_period = cast_handle->sampling_period;
+	cast_handle->internal_rate_ratio = 1;
+
+	// If the actual signal sampling rate is greater than the max internal rate, the
+	// internal rates will be reduced.
+	if( r_sample_rate > (realtype)DFXP_MAX_INTERNAL_SAMPLING_FREQ )
+	{
+		if(r_sample_rate < (realtype)DFXP_MAX_SAMPLING_FREQ)
+		{
+			cast_handle->internal_sampling_freq = r_sample_rate/(realtype)2.0;
+			cast_handle->internal_sampling_period = (realtype)1.0/(cast_handle->internal_sampling_freq);
+			cast_handle->internal_rate_ratio = 2;
+		}
+		else // 192khz case
+		{
+			cast_handle->internal_sampling_freq = r_sample_rate/(realtype)4.0;
+			cast_handle->internal_sampling_period = (realtype)1.0/(cast_handle->internal_sampling_freq);
+			cast_handle->internal_rate_ratio = 4;
+		}
+	}
+
+	/* Check to see if this format is supported */
+	if( (r_sample_rate  > (realtype)DFXP_MAX_SAMPLING_FREQ) ||
+		 (r_sample_rate  < (realtype)DFXP_MIN_SAMPLING_FREQ) ||
+		 (i_num_channels > DFXP_MAX_NUM_CHANNELS) ||
+		 (i_bits_per_sample > DFXP_MAX_BITS_PER_SAMPLE) ||
+		 (i_bits_per_sample < DFXP_MIN_BITS_PER_SAMPLE) )
+	{
+		/* Set unsupported flag and skip remainining initialization functions if format isn't supported */
+		cast_handle->unsupported_format_flag = IS_TRUE;
+		return(OKAY);
+	}
+	else
+		cast_handle->unsupported_format_flag = IS_FALSE;
+
+	/* Reinitialize the dynamic qnt handles */
+   if (dfxp_InitDynamicQnts(hp_dfxp) != OKAY)
+		return(NOT_OKAY);
+
+	/* Communicate to the DSP all the new settings */
+   if (dfxp_ComLoadAndRun(hp_dfxp) != OKAY)
+		return(NOT_OKAY);
+   if (dfxpCommunicateAll(hp_dfxp) != OKAY)
+		return(NOT_OKAY);
+
+	if (cast_handle->trace.mode)
+	{
+		swprintf(cast_handle->wcp_msg1, L"dfxpBeginProcess: Successful Finish");
+	   (cast_handle->slout1)->Message_Wide(FIRST_LINE, cast_handle->wcp_msg1);
+   }
+
+	return(OKAY);
+}
+
+/*
+ * FUNCTION: dfxpSetValidBits() 
+ * DESCRIPTION:
+ *   Initially set or change the valid bits for processing.  For example the bps may be set to 24
+ *   however valid bits may only be 20.
+ *
+ *   NOTE: THIS FUNCTION MUST BE CALLED AFTER dfxpBeginProcess BECAUSE THAT FUNCTION RESETS THE 
+ *         VALID_BITS TO THE SAME AS THE BPS.
+ */
+int dfxpSetValidBits(PT_HANDLE *hp_dfxp, int i_valid_bits)
+{
+	struct dfxpHdlType *cast_handle;
+
+	cast_handle = (struct dfxpHdlType *)(hp_dfxp);
+
+	if (cast_handle == NULL)
+		return(OKAY);
+
+	if (cast_handle->valid_bits != i_valid_bits)
+	{
+		cast_handle->valid_bits = i_valid_bits;
+	}
+
+	return(OKAY);
+}
+
+/*
+ * FUNCTION: dfxp_UpdateBufferLengthInfo() 
+ * DESCRIPTION:
+ *   
+ *  Record into the registry info about the length of the buffer.
+ *
+ *  Check if this is the longest buffer processed so far.  If so it recoreds the length in the
+ *  registry so that the UI can utilize it for determining things like whether or not processing 
+ *  has stopped.
+ *
+ */
+int dfxp_UpdateBufferLengthInfo(PT_HANDLE *hp_dfxp, int i_num_sample_sets, int *ip_current_buffer_msecs)
+{
+	struct dfxpHdlType *cast_handle;
+   
+	int i_longest_buffer_msecs;
+
+	cast_handle = (struct dfxpHdlType *)(hp_dfxp);
+
+	if (cast_handle == NULL)
+		return(OKAY);
+	
+	/* Calculate the number of msecs in this buffer */
+	*ip_current_buffer_msecs = (int)((i_num_sample_sets * cast_handle->sampling_period) * (realtype)1000.0);
+
+	/* Get the length of longest buffer in msecs so far */
+	if (dfxp_SessionReadIntegerValue(hp_dfxp, DFXP_REGISTRY_LONGEST_BUFFER_MSECS_WIDE, 0, 
+												&i_longest_buffer_msecs) != OKAY)
+		return(NOT_OKAY);
+
+	/* Check if this is the longest buffer so far.  If so, record it's length */
+	if (*ip_current_buffer_msecs > i_longest_buffer_msecs)
+	{
+		if (dfxp_StoreLongestBufferSize(hp_dfxp, *ip_current_buffer_msecs) != OKAY)
+			return(NOT_OKAY);
+	}
+
+	return(OKAY);
+}
+
+
+/*
+ * FUNCTION: dfxp_StoreLongestBufferSize() 
+ * DESCRIPTION:
+ *   
+ *  Record into the registry the passed size as the longest buffer processed in msecs.
+ *
+ */
+int dfxp_StoreLongestBufferSize(PT_HANDLE *hp_dfxp, int i_longest_buffer_msecs)
+{
+	struct dfxpHdlType *cast_handle;
+   
+	cast_handle = (struct dfxpHdlType *)(hp_dfxp);
+
+	if (cast_handle == NULL)
+		return(OKAY);
+	
+	/* 
+	 * NOTE: THIS SHOULD BE MOVED TO SHARED MEMORY.  RIGHT NOW IT MAY FAIL IF RUNNING IN EXE LIKE
+	 *		   INTERNET EXPLORER WHICH DOES NOT ALLOW REGISTRY WRITES.
+	 */
+	if (dfxp_SessionWriteIntegerValue(hp_dfxp, DFXP_REGISTRY_LONGEST_BUFFER_MSECS_WIDE, i_longest_buffer_msecs) != OKAY)
+		return(OKAY);
+
+	return(OKAY);
+}
+
+===== dsp\ptutil\dfxp\dfxpProcessReal.cpp =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+Contributors:
+	www.theremino.com (2025)
+	
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/* dfxpProcessReal.cpp */
+
+#include <windows.h>
+#include <stdio.h>
+#include <time.h>
+
+#include "u_dfxp.h" /* Must go before codedefs.h due to mmgr */
+#include "codedefs.h"
+
+#include "dfxp.h"
+
+#include "mth.h"
+#include "realSample.h"
+#include "spectrum.h"
+#include "com.h"
+#include "DfxSdk.h"
+#include "BinauralSyn.h"
+#include "GraphicEq.h"
+
+extern "C" {
+#include "comSftwr.h"
+}
+
+/*
+ * FUNCTION: dfxpModifyRealtypeSamples() 
+ * DESCRIPTION:
+ *   Process the passed buffer of realtype point values.  
+ *
+ *   NOTE: This processing is always done in-place.
+ */
+int dfxpModifyRealtypeSamples(PT_HANDLE *hp_dfxp, realtype *rp_samples, int i_num_sample_sets, int i_reorder)
+{
+	struct dfxpHdlType *cast_handle;
+   int stereo_in_mode;
+	int stereo_out_mode;
+	int total_buffer_length;
+	realtype tmp_float;
+	realtype *rp_channels;
+   int bypass_all;
+	int input_slipped;
+	realtype *rp_buf;
+	int i,j,k;
+	int spectrum_process_num_channels;
+	int i_current_buffer_msecs;
+	int i_dfx_tuned_track_playing;
+	int center_nonzero, sub_nonzero, side_nonzero, rear_nonzero;
+	realtype ftmp;
+	BOOL b_lean_and_mean;
+	int i_eq_on;
+
+	cast_handle = (struct dfxpHdlType *)(hp_dfxp);
+
+	if (cast_handle == NULL)
+		return(OKAY);
+
+	/* 
+	 * Set whether we are going to do lean and mean processing which is necessary for the new
+	 * DFX 11 style which uses the virtual soundcard.
+	 */
+	b_lean_and_mean = FALSE;
+	if (!cast_handle->processing_only)
+	{
+		b_lean_and_mean = TRUE;
+	}
+
+	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Entered");
+
+   if (!(cast_handle->fully_initialized))
+		return(NOT_OKAY);
+
+	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling dfxp_UpdateBufferLengthInfo()");
+
+	if (!b_lean_and_mean)
+	{
+		/* 
+		 * Check if this is the longest buffer so far, and if so record it's length in the registry 
+		 * Also update the average buffer length info.
+		 */
+		if (dfxp_UpdateBufferLengthInfo(hp_dfxp, i_num_sample_sets, &i_current_buffer_msecs) != OKAY)
+			return(NOT_OKAY);
+	}
+
+	total_buffer_length = cast_handle->num_channels_out * i_num_sample_sets;
+
+	//If buffer is bigger than max size or format is unsupported, just return with no processing applied
+	//Note buffer is sized to account for multiple channels, so test below is correct
+	if( (i_num_sample_sets > DAW_MAX_BUFFER_SIZE ) || (cast_handle->unsupported_format_flag == IS_TRUE) )
+		return(OKAY);
+
+	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling dfxp_ClearBuffersIfSongStart()");
+
+	/* Check if this is a new song and therefore we need to clear out the previous buffers */
+	if (!b_lean_and_mean)
+	{
+		if (dfxp_ClearBuffersIfSongStart(hp_dfxp) != OKAY)
+			return(NOT_OKAY);
+	}
+
+	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling dfxpGetButtonValue()");
+
+	/* Get the bypass all setting */;
+	if (dfxpGetButtonValue(hp_dfxp, DFX_UI_BUTTON_BYPASS, &bypass_all) != OKAY)
+		return(NOT_OKAY);
+
+	/* 
+	 * Check if a DFX printed track (iDFX) is playing.  
+	 * If so, then bypass the processing.
+	 */
+	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling dfxpGetDfxPrintedTrackPlaying()");
+
+	if (dfxpGetDfxTunedTrackPlaying(hp_dfxp, &i_dfx_tuned_track_playing) != OKAY)
+		return(NOT_OKAY);
+	if (i_dfx_tuned_track_playing)
+		bypass_all = IS_TRUE;
+
+	// Do EQ processing
+	if (!bypass_all)
+	{
+		if (dfxpEqGetProcessingOn(hp_dfxp, DFXP_STORAGE_TYPE_MEMORY, &i_eq_on) != OKAY)
+			return(NOT_OKAY);
+
+		// Disabling EQ bypasses the full GraphicEq chain. When EQ is enabled,
+		// flat EQ bands remain pass-through while volume leveling is still applied.
+		if (i_eq_on &&
+			((cast_handle->num_channels_out <= 2) || (cast_handle->num_channels_out == 6) || (cast_handle->num_channels_out == 8)))
+		{
+			if (GraphicEqProcess(cast_handle->eq.graphicEq_hdl,
+										 rp_samples, rp_samples, i_num_sample_sets, cast_handle->num_channels_out,
+										 cast_handle->sampling_freq) != OKAY)
+				return(NOT_OKAY);
+		}
+	}
+	else
+	{
+		if (dfxpEqGetProcessingOn(hp_dfxp, DFXP_STORAGE_TYPE_MEMORY, &i_eq_on) != OKAY)
+			return(NOT_OKAY);
+		if (i_eq_on &&
+			((cast_handle->num_channels_out <= 2) || (cast_handle->num_channels_out == 6) || (cast_handle->num_channels_out == 8))) // SosProcess ERROR
+		{
+			if (GraphicEqProcess_MasterGainOnly(cast_handle->eq.graphicEq_hdl,
+												rp_samples, rp_samples, i_num_sample_sets, cast_handle->num_channels_out,
+												cast_handle->sampling_freq) != OKAY)
+												return(NOT_OKAY);
+		}
+	}
+
+	// Binaural processing to map 6/8 channel signal to stereo for headphone usage.
+	// For stereo input, adds depth to stereo output.
+	//
+	// PTNOTE - currently binaural headphone processing is only implemented for 48k and lower sampling rates
+	if( cast_handle->binaural_headphone_on_flag && (!bypass_all) && (cast_handle->sampling_freq <= (realtype)48000.0) )
+	{
+		if ( cast_handle->num_channels_out == 2 )
+		{
+			if ( BinauralSynProcessStereoFormat(cast_handle->BinauralSyn_hdl, 
+										 rp_samples, (int)cast_handle->sampling_freq, i_num_sample_sets, rp_samples) != OKAY )
+				return(NOT_OKAY);
+		}
+
+		if ( (cast_handle->num_channels_out == 6) || (cast_handle->num_channels_out == 8) )
+		{
+			if( BinauralSynProcessSurroundFormatWindowsOrdering(cast_handle->BinauralSyn_hdl,
+								cast_handle->num_channels_out, (int)cast_handle->sampling_freq,
+								rp_samples, i_num_sample_sets, rp_samples) != OKAY)
+				return(NOT_OKAY);
+		}
+	}
+
+	/* Set the stereo in and out modes */
+	if (cast_handle->num_channels_out == 1)
+	{
+		stereo_in_mode = IS_FALSE;
+		stereo_out_mode = IS_FALSE;
+	}
+	else
+	{
+		stereo_in_mode = IS_TRUE;
+		stereo_out_mode = IS_TRUE;
+	}
+
+	/* Initialize input slipped flag */
+	input_slipped = IS_FALSE;
+
+	/* Do the stream id analysis */
+/*
+		if (dfxp_StreamAnalysisForSongID(hp_dfxp, 
+												  rp_samples, i_num_sample_sets,
+			    							     cast_handle->num_channels_in, cast_handle->sampling_freq) != OKAY)
+			return(NOT_OKAY);
+*/
+
+	// If input is SurroundSound in standard Windows format, reorder for DFX processing
+	// See MS support doc "Multiple Channel Audio Data and WAVE Files" http://www.microsoft.com/whdc/device/audio/multichaud.mspx#EVHAC
+	// for info on multi-channel signal ordering.
+	//Ordering for 5.1 is: Front Left, Front Right, Front Center, Low Frequency, Back Left, Back Right
+	//Ordering for 7.1 is: Front Left, Front Right, Front Center, Low Frequency, Back Left, Back Right, Side Left, Side Right
+ 
+	// Zero "zero check" flags
+	center_nonzero = 0;
+	sub_nonzero = 0;
+	side_nonzero = 0;
+	rear_nonzero = 0;
+
+	// Handle quad case
+	if ( (cast_handle->num_channels_out == 4) && (i_reorder) )
+	{
+		rp_buf = cast_handle->r_samples_reordered;
+
+		for(i=0; i<i_num_sample_sets; i++)
+		{
+			j = i * 2;
+			k = i * 4;
+
+			// Front channels
+		   rp_buf[j] = rp_samples[k];
+		   rp_buf[j + 1] = rp_samples[k+1];
+
+			// Rear channels
+		   ftmp = rp_samples[k+2];
+			if( ftmp != (realtype)0.0 )
+				rear_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 2 + j] = ftmp;
+
+		   ftmp = rp_samples[k+3];
+			if( ftmp != (realtype)0.0 )
+				rear_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 2 + j + 1] = ftmp;
+		}
+	}
+	else if ( (cast_handle->num_channels_out == 6) && (i_reorder) )
+	{
+		rp_buf = cast_handle->r_samples_reordered;
+
+		for(i=0; i<i_num_sample_sets; i++)
+		{
+			j = i * 2;
+			k = i * 6;
+
+			// Front channels
+		   rp_buf[j] = rp_samples[k];
+		   rp_buf[j + 1] = rp_samples[k+1];
+
+			// Center channel
+		   ftmp = rp_samples[k+2];
+			if( ftmp != (realtype)0.0 )
+				center_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 2 + i] = ftmp;
+
+			// Subwoofer channel
+		   ftmp = rp_samples[k+3];
+			if( ftmp != (realtype)0.0 )
+				sub_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 3 + i] = ftmp;
+
+			// Rear channels
+		   ftmp = rp_samples[k+4];
+			if( ftmp != (realtype)0.0 )
+				rear_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 4 + j] = ftmp;
+
+		   ftmp = rp_samples[k+5];
+			if( ftmp != (realtype)0.0 )
+				rear_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 4 + j + 1] = ftmp;
+		}
+	}
+	else if ( (cast_handle->num_channels_out == 8) && (i_reorder) )
+	{
+		rp_buf = cast_handle->r_samples_reordered;
+
+		for(i=0; i<i_num_sample_sets; i++)
+		{
+			j = i * 2;
+			k = i * 8;
+
+			// Front channels
+		   rp_buf[j] = rp_samples[k];
+		   rp_buf[j + 1] = rp_samples[k+1];
+
+			// Center channel
+		   ftmp = rp_samples[k+2];
+			if( ftmp != (realtype)0.0 )
+				center_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 2 + i] = ftmp;
+
+			// Subwoofer channel
+		   ftmp = rp_samples[k+3];
+			if( ftmp != (realtype)0.0 )
+				sub_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 3 + i] = ftmp;
+
+			// Rear channels
+		   ftmp = rp_samples[k+4];
+			if( ftmp != (realtype)0.0 )
+				rear_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 4 + j] = ftmp;
+
+		   ftmp = rp_samples[k+5];
+			if( ftmp != (realtype)0.0 )
+				rear_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 4 + j + 1] = ftmp;
+
+			// Side channels
+		   ftmp = rp_samples[k+6];
+			if( ftmp != (realtype)0.0 )
+				side_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 6 + j] = ftmp;
+
+		   ftmp = rp_samples[k+7];
+			if( ftmp != (realtype)0.0 )
+				side_nonzero = 1;
+		   rp_buf[i_num_sample_sets * 6 + j + 1] = ftmp;
+		}
+	}
+	else
+		rp_buf = rp_samples;
+
+	/* 
+	 * Do the DFX processing.  
+	 * In Remix case, we only want to do this to avoid clipping.
+	 */
+	if (!bypass_all)
+   {
+		if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+			(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling realSampleForceLegalValues_ArrayOnly()");
+
+		/* First do a pass on the buffer to make sure all the values are in legal range */
+		if (!b_lean_and_mean)
+		{
+			if (realSampleForceLegalValues_ArrayOnly(rp_buf, (long)total_buffer_length) != OKAY)
+				return(NOT_OKAY);
+		}
+
+		switch (cast_handle->num_channels_out)
+		{
+		case 1: case 2:
+			if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+				(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling comProcessWaveBuffer() : Case 1 or 2");
+			
+			
+			if (comProcessWaveBuffer(cast_handle->com_hdl_front, (long *)rp_buf, &tmp_float, (long)i_num_sample_sets, 
+                               stereo_in_mode, stereo_out_mode, cast_handle->internal_rate_ratio,(int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+				return(NOT_OKAY);
+			
+			break;
+
+		case 4:
+			rp_channels = rp_buf;
+
+			if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+				(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling comProcessWaveBuffer() : Case 4");
+
+			if (comProcessWaveBuffer(cast_handle->com_hdl_front, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+                               IS_TRUE, IS_TRUE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+				return(NOT_OKAY);
+
+			rp_channels += 2 * i_num_sample_sets;
+			if( rear_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_rear, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_TRUE, IS_TRUE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+			break;
+
+		case 6:
+			rp_channels = rp_buf;
+
+			if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+				(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling comProcessWaveBuffer() : Case 6");
+
+			if (comProcessWaveBuffer(cast_handle->com_hdl_front, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+                               IS_TRUE, IS_TRUE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+				return(NOT_OKAY);
+
+			rp_channels += 2 * i_num_sample_sets;
+			if( center_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_center, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_FALSE, IS_FALSE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+
+			rp_channels += i_num_sample_sets;
+			if( sub_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_subwoofer, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_FALSE, IS_FALSE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+
+			rp_channels += i_num_sample_sets;
+			if( rear_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_rear, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_TRUE, IS_TRUE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+
+			break;
+
+		case 8:
+			rp_channels = rp_buf;
+
+			if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+				(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling comProcessWaveBuffer() : Case 8");
+
+			if (comProcessWaveBuffer(cast_handle->com_hdl_front, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+                               IS_TRUE, IS_TRUE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+				return(NOT_OKAY);
+
+			rp_channels += 2 * i_num_sample_sets;
+			if( center_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_center, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_FALSE, IS_FALSE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+
+			rp_channels += i_num_sample_sets;
+			if( sub_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_subwoofer, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_FALSE, IS_FALSE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+
+			rp_channels += i_num_sample_sets;
+			if( rear_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_rear, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_TRUE, IS_TRUE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+
+			rp_channels += 2 * i_num_sample_sets;
+			if( side_nonzero )
+			{
+				if (comProcessWaveBuffer(cast_handle->com_hdl_side, (long *)rp_channels, &tmp_float, (long)i_num_sample_sets, 
+											 IS_TRUE, IS_TRUE, cast_handle->internal_rate_ratio, (int)COM_32_BIT_FLOAT_SAMPLES) != OKAY)
+					return(NOT_OKAY);
+			}
+
+			break;
+		}
+   }
+
+	/* Analyse the output buffer's spectrum */
+	if (cast_handle->spectrum.spectrum_hdl != NULL)
+	{
+		/* 
+		 * Generate the new spectrum values based on the buffer 
+		 * Note: In surround sound case will just do the spectrum of the front two channels, 
+		 *       before reordering 
+		 */
+		spectrum_process_num_channels = 2; 
+		if (cast_handle->num_channels_in == 1)
+				spectrum_process_num_channels = 1;
+
+		if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+			(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling spectrumProcess()");
+
+		if (spectrumProcess(cast_handle->spectrum.spectrum_hdl, rp_buf, i_num_sample_sets, 
+								  spectrum_process_num_channels, cast_handle->sampling_freq,
+								  (!bypass_all)) != OKAY)
+			return(NOT_OKAY);
+
+		/*
+		 * Send the spectrum to the GUI.
+		 * Note: In case of small buffers, it only write once every time a specified number
+		 *       of samples sets have been processed.
+		 */
+		cast_handle->spectrum.sample_sets_since_last_spectrum_save = 
+			cast_handle->spectrum.sample_sets_since_last_spectrum_save + i_num_sample_sets;
+
+		if (cast_handle->spectrum.sample_sets_since_last_spectrum_save > DFXP_SAMPLE_SETS_PER_SAVE_SPECTRUM)
+		{
+			if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+				(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Calling dfxp_SpectrumSaveToFile()");
+
+			if (dfxp_SpectrumStoreCurrentValuesInSharedMemory(hp_dfxp, IS_FALSE) != OKAY)
+				return(NOT_OKAY);
+
+			cast_handle->spectrum.sample_sets_since_last_spectrum_save = 0;
+		}
+	}
+
+	// If input is Quad
+	if ( (cast_handle->num_channels_out == 4) && (i_reorder) )
+		for(i=0; i<i_num_sample_sets; i++)
+		{
+			j = i * 2;
+			k = i * 4;
+
+			// Front channels
+			rp_samples[k]   = rp_buf[j];
+			rp_samples[k+1] = rp_buf[j+1];
+
+			// Rear channels
+			rp_samples[k+2] = rp_buf[i_num_sample_sets * 2 + j];
+			rp_samples[k+3] = rp_buf[i_num_sample_sets * 2 + j + 1];
+		}
+	// If input is SurroundSound in standard Windows format, put output back in that order
+	else if ( (cast_handle->num_channels_out == 6) && (i_reorder) )
+		for(i=0; i<i_num_sample_sets; i++)
+		{
+			j = i * 2;
+			k = i * 6;
+
+			// Front channels
+			rp_samples[k]   = rp_buf[j];
+			rp_samples[k+1] = rp_buf[j+1];
+
+			// Center channel
+			rp_samples[k+2] = rp_buf[i_num_sample_sets * 2 + i];
+
+			// Subwoofer channel
+			rp_samples[k+3] = rp_buf[i_num_sample_sets * 3 + i];
+
+			// Rear channels
+			rp_samples[k+4] = rp_buf[i_num_sample_sets * 4 + j];
+			rp_samples[k+5] = rp_buf[i_num_sample_sets * 4 + j + 1];
+		}
+	else	if ( (cast_handle->num_channels_out == 8) && (i_reorder) )
+		for(i=0; i<i_num_sample_sets; i++)
+		{
+			j = i * 2;
+			k = i * 8;
+
+			// Front channels
+			rp_samples[k]   = rp_buf[j];
+			rp_samples[k+1] = rp_buf[j+1];
+
+			// Center channel
+			rp_samples[k+2] = rp_buf[i_num_sample_sets * 2 + i];
+
+			// Subwoofer channel
+			rp_samples[k+3] = rp_buf[i_num_sample_sets * 3 + i];
+
+			// Rear channels
+			rp_samples[k+4] = rp_buf[i_num_sample_sets * 4 + j];
+			rp_samples[k+5] = rp_buf[i_num_sample_sets * 4 + j + 1];
+
+			// Rear channels
+			rp_samples[k+6] = rp_buf[i_num_sample_sets * 6 + j];
+			rp_samples[k+7] = rp_buf[i_num_sample_sets * 6 + j + 1];
+		}
+
+	/* Take care of recording */
+	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyShortIntSamples(): Calling dfxp_RecordBufferProcessed()");
+
+	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_real_samples_done))
+		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyRealtypeSamples(): Success");
+
+	cast_handle->trace.i_process_real_samples_done = IS_TRUE;
+
+	return(OKAY);
+}
+
+
+===== fxsound\Source\GUI\FxBalanceSlider.h =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include <JuceHeader.h>
+
+//==============================================================================
+/*
+*/
+
+class FxBalanceSlider : public Slider
+{
+public:
+	FxBalanceSlider(float default_value);
+	~FxBalanceSlider() = default;
+
+private:
+	static constexpr int X_MARGIN = 15;
+	static constexpr int LABEL_HEIGHT = 14;
+	static constexpr int LABEL_WIDTH = 40;
+
+	void valueChanged() override;
+	void resized() override;
+	void paint(Graphics& g) override;
+	bool keyPressed(const KeyPress& key) override;
+	void mouseDown(const MouseEvent& event) override;
+
+	void updateValueLabel();
+
+	Label value_label_;
+	std::unique_ptr<Drawable> slider_thumb_;
+	std::unique_ptr<Drawable> slider_thumb_grey_;
+	const float default_value_;
+};
+
+
+
+
+===== fxsound\Source\GUI\FxBalanceSlider.cpp =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <JuceHeader.h>
+#include "FxController.h"
+#include "FxTheme.h"
+#include "FxBalanceSlider.h"
+
+//==============================================================================
+FxBalanceSlider::FxBalanceSlider(float default_value) : default_value_(default_value)
+{
+	slider_thumb_ = Drawable::createFromImageData(FXIMAGE(SliderThumb), FXIMAGESIZE(SliderThumb));
+	slider_thumb_grey_ = Drawable::createFromImageData(FXIMAGE(SliderThumbBW), FXIMAGESIZE(SliderThumbBW));
+
+	setMouseCursor(MouseCursor::PointingHandCursor);
+
+	auto& controller = FxController::getInstance();
+	auto& theme = dynamic_cast<FxTheme&>(getLookAndFeel());
+
+	setSliderStyle(Slider::LinearHorizontal);
+	setRange(-20, 20, 2);
+	setValue(controller.getBalance());
+	setTextBoxStyle(Slider::NoTextBox, false, 0, 0);
+	setWantsKeyboardFocus(true);
+
+	value_label_.setFont(theme.getSmallFont().withHeight(11.0f));
+	value_label_.setJustificationType(Justification::centredLeft);
+
+	addAndMakeVisible(value_label_);
+}
+
+void FxBalanceSlider::valueChanged()
+{
+	auto value = getValue();
+	auto& controller = FxController::getInstance();
+
+	if (controller.getBalance() != value)
+		controller.setBalance((float)value);
+
+	updateValueLabel();
+}
+
+void FxBalanceSlider::resized()
+{
+	Slider::resized();
+
+	updateValueLabel();
+}
+
+void FxBalanceSlider::paint(Graphics& g)
+{
+	auto& theme = dynamic_cast<FxTheme&>(getLookAndFeel());
+	auto layout = theme.getSliderLayout(*this);
+
+	auto radius = FxTheme::SLIDER_THUMB_RADIUS;
+	auto bounds = layout.sliderBounds.toFloat();
+	auto x = bounds.getX();
+	auto y = bounds.getY();
+	auto width = bounds.getWidth();
+	auto height = bounds.getHeight();
+	auto pos = getPositionOfValue(getValue());
+
+	auto value = static_cast<float>(getValue());
+	float scaled_value = (value - (-20.0f)) / (20.0f - (-20.0f));
+
+	Colour left_colour = Colour(FXCOLOR(SliderTrack)).withAlpha(1.0f - scaled_value);
+	Colour right_colour = Colour(FXCOLOR(SliderTrack)).withAlpha(scaled_value);
+	if (!isEnabled())
+	{
+		left_colour = left_colour.withSaturation(0.0);
+		right_colour = right_colour.withSaturation(0.0);
+	}
+
+	ColourGradient gradient = ColourGradient::horizontal(left_colour, x, right_colour, width);
+
+	g.setGradientFill(gradient);
+	g.fillRoundedRectangle(x, y + (height - 3.0f) / 2.0f, width, 3.0f, 5.6f);
+
+	if (isEnabled())
+		slider_thumb_->drawWithin(g, juce::Rectangle<float>(pos - radius, y + height / 2.0f - radius, radius * 2.0f, radius * 2.0f), { RectanglePlacement::centred }, 1.0f);
+	else
+		slider_thumb_grey_->drawWithin(g, juce::Rectangle<float>(pos - radius, y + height / 2.0f - radius, radius * 2.0f, radius * 2.0f), { RectanglePlacement::centred }, 1.0f);
+
+	if (hasKeyboardFocus(true))
+	{
+		Colour colour = Colour(FXCOLOR(SliderHighlight)).withAlpha(0.1f);
+		g.setFillType(colour);
+		g.fillRoundedRectangle(juce::Rectangle<float>(x, y, width, height).expanded(FxTheme::SLIDER_THUMB_RADIUS / 2, FxTheme::SLIDER_THUMB_RADIUS / 2), height + FxTheme::SLIDER_THUMB_RADIUS);
+	}
+}
+
+bool FxBalanceSlider::keyPressed(const KeyPress& key)
+{
+	if (isEnabled())
+	{
+		if (key.isKeyCode(KeyPress::upKey))
+		{
+			setValue(getValue() + getInterval());
+			return true;
+		}
+		else if (key.isKeyCode(KeyPress::downKey))
+		{
+			setValue(getValue() - getInterval());
+			return true;
+		}
+	}
+
+	return false;
+}
+
+void FxBalanceSlider::mouseDown(const juce::MouseEvent& event)
+{
+	// Check if right mouse button is pressed, or this is a double-click
+	if (event.mods.isRightButtonDown() || event.getNumberOfClicks() >= 2)
+	{
+		// Reset the slider to its default value. See FxAudioSlider::mouseDown
+		// for why this is handled here rather than in mouseDoubleClick.
+		setValue(default_value_, NotificationType::sendNotification);
+	}
+	else
+	{
+		// Default behavior for other buttons
+		Slider::mouseDown(event);
+	}
+}
+
+void FxBalanceSlider::updateValueLabel()
+{
+	auto value = getValue();
+
+	// Update value label text
+	auto text = String::formatted("%0.0f dB", std::fabs(value));
+	value_label_.setText(text, NotificationType::dontSendNotification);
+
+	// Position label based on slider thumb position
+	auto pos = getPositionOfValue(value);
+	auto x = pos + FxTheme::SLIDER_THUMB_RADIUS / 2 + 1;
+	value_label_.setBounds(static_cast<int>(x), (getHeight() - LABEL_HEIGHT) / 2, LABEL_WIDTH, LABEL_HEIGHT);
+
+	slider_thumb_ = Drawable::createFromImageData(FXIMAGE(SliderThumb), FXIMAGESIZE(SliderThumb));
+	slider_thumb_grey_ = Drawable::createFromImageData(FXIMAGE(SliderThumbBW), FXIMAGESIZE(SliderThumbBW));
+}
+
+
+===== fxsound\Source\GUI\FxProView.h =====
+#pragma once
+
+#include <JuceHeader.h>
+#include <functional>
+#include <cmath>
+#include "FxView.h"
+#include "FxAudioControls.h"
+#include "FxEqualizer.h"
+#include "FxVisualizer.h"
+
+class YmRadarDial : public juce::Component
+{
+public:
+    std::function<void(float)> onAngleDragged;
+    float angleDeg = 0.0f;
+    bool enabled3d = false;
+    bool autoOrbit = true;
+
+    YmRadarDial();
+    void paint(juce::Graphics& g) override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+
+private:
+    void updateAngleFromPoint(juce::Point<float> p);
+};
+
+class YmStudioPanel : public juce::Component, private juce::Timer
+{
+public:
+    static constexpr int TOTAL_HEIGHT = 192;
+    std::function<void()> onPresetApplied;
+
+    YmStudioPanel();
+    ~YmStudioPanel() override;
+
+    void paint(juce::Graphics& g) override;
+    void resized() override;
+    void syncFromIni();
+
+private:
+    bool swapLr_ = false;
+    float balance_ = 0.0f;
+    bool spatialEnabled_ = false;
+    bool autoOrbit_ = true;
+    float orbitSpeed_ = 0.14f;
+    float manualAngle_ = 0.0f;
+    float roomWidth_ = 1.25f;
+    double animPhaseRad_ = 0.0;
+    int activePreset_ = -1;
+
+    juce::OwnedArray<juce::TextButton> presetBtns_;
+
+    juce::Label lrTitle_;
+    juce::TextButton swapBtn_;
+    juce::Label balLabel_;
+    juce::Label balValue_;
+    juce::Slider balSlider_;
+    juce::TextButton testLeftBtn_;
+    juce::TextButton testCenterBtn_;
+    juce::TextButton testRightBtn_;
+
+    juce::Label spTitle_;
+    juce::Label spAngleInfo_;
+    juce::TextButton spToggleBtn_;
+    YmRadarDial radar_;
+    juce::TextButton autoOrbitBtn_;
+    juce::TextButton fixedAngleBtn_;
+    juce::Label spParamLabel_;
+    juce::Label spParamValue_;
+    juce::Slider spParamSlider_;
+    juce::Label roomLabel_;
+    juce::Label roomValue_;
+    juce::Slider roomSlider_;
+
+    static juce::File getIniFile();
+    void loadIni();
+    void writeIni();
+    void syncUi();
+    void updateTimerState();
+    void applyPreset(int idx);
+    void timerCallback() override;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(YmStudioPanel)
+};
+
+class FxProView : public FxView
+{
+public:
+    FxProView();
+    ~FxProView() = default;
+
+    void startVisualizer();
+    void pauseVisualizer();
+    void update();
+    void setLookAndFeel();
+
+private:
+    static constexpr int WIDTH = 1040;
+    static constexpr int YM_PANEL_H = YmStudioPanel::TOTAL_HEIGHT;
+    static constexpr int HEIGHT = 351 + YM_PANEL_H + 16;
+    static constexpr int PRESET_LIST_X = 40;
+    static constexpr int OUTPUT_LIST_X = 530;
+    static constexpr int LIST_Y = 32;
+    static constexpr int AUDIO_X = 40;
+    static constexpr int AUDIO_Y = 88;
+    static constexpr int LIST_WIDTH = 470;
+    static constexpr int LIST_HEIGHT = 40;
+
+    void resized() override;
+    void paint(Graphics& g) override;
+    void comboBoxChanged(ComboBox* combobox) override;
+    void modelChanged(FxModel::Event model_event) override;
+    void mouseEnter(const MouseEvent& mouse_event) override;
+    void mouseExit(const MouseEvent& mouse_event) override;
+
+    FxAudioControls audio_controls_;
+    FxEqualizer equalizer_;
+    TooltipWindow tool_tip_;
+    FxVisualizer visualizer_;
+    YmStudioPanel ym_panel_;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FxProView)
+};
+
+===== fxsound\Source\GUI\FxProView.cpp =====
+#include <JuceHeader.h>
+#include "FxProView.h"
+#include "FxController.h"
+#include "FxTheme.h"
+
+namespace ym_ui
+{
+    struct PresetDef
+    {
+        const wchar_t* name;
+        float bands[10];
+        float fx[5]; // clarity, ambience, surround, dynamic, bass
+    };
+
+    static const PresetDef kPresets[] = {
+        { L"Nghe nh\u1ea1c hay",      {  3.0f, 2.5f, 1.0f,-1.0f,-1.0f, 0.0f, 1.5f, 2.5f, 3.0f, 2.0f }, { 4.0f, 3.0f, 3.5f, 2.0f, 3.0f } },
+        { L"Bolero / Tr\u1eef t\u00ecnh", {  1.5f, 1.0f, 0.5f,-0.5f, 0.5f, 2.0f, 2.5f, 1.5f, 1.5f, 1.0f }, { 5.0f, 4.0f, 3.0f, 1.5f, 1.5f } },
+        { L"Remix / EDM",             {  5.0f, 4.5f, 2.0f,-1.5f,-1.5f, 0.0f, 1.0f, 2.5f, 3.5f, 3.0f }, { 4.0f, 2.0f, 4.5f, 3.0f, 5.5f } },
+        { L"Acoustic / Chill",        {  1.0f, 1.5f, 0.0f,-0.5f, 0.0f, 1.0f, 2.0f, 2.5f, 2.5f, 2.0f }, { 5.5f, 5.0f, 4.0f, 1.0f, 1.0f } },
+        { L"Loa laptop / \u0110T",    { -2.0f, 1.5f, 3.0f,-1.0f, 0.0f, 1.5f, 3.0f, 2.5f, 1.5f, 0.5f }, { 5.5f, 2.5f, 2.5f, 3.0f, 2.5f } },
+        { L"Karaoke m\u01b0\u1ee3t",  {  1.0f, 1.5f, 0.0f,-1.5f,-0.5f, 1.5f, 2.5f, 1.5f, 1.0f, 0.5f }, { 5.0f, 4.0f, 4.0f, 2.0f, 2.0f } },
+        { L"Ph\u1eb3ng (G\u1ed1c)",   {  0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f } },
+    };
+    static constexpr int kPresetCount = 7;
+
+    static const float kSrcFreqs[10] = { 32.f, 64.f, 125.f, 250.f, 500.f, 1000.f, 2000.f, 4000.f, 8000.f, 16000.f };
+
+    static float interpDb(float freq, const float gains[10])
+    {
+        if (freq <= kSrcFreqs[0]) return gains[0];
+        if (freq >= kSrcFreqs[9]) return gains[9];
+        const float tLog = std::log2(freq);
+        for (int i = 0; i < 9; ++i)
+        {
+            if (freq >= kSrcFreqs[i] && freq <= kSrcFreqs[i + 1])
+            {
+                const float r = (tLog - std::log2(kSrcFreqs[i])) / (std::log2(kSrcFreqs[i + 1]) - std::log2(kSrcFreqs[i]));
+                return gains[i] * (1.0f - r) + gains[i + 1] * r;
+            }
+        }
+        return 0.0f;
+    }
+
+    static juce::Colour accentRed() { return juce::Colour(0xffea384c); }
+    static juce::Colour cardBg()    { return juce::Colour(0xff101013); }
+    static juce::Colour cardLine()  { return juce::Colour(0xff27272e); }
+    static juce::Colour btnDark()   { return juce::Colour(0xff1c1c22); }
+    static juce::Colour txtMain()   { return juce::Colour(0xfff1f1f4); }
+    static juce::Colour txtMuted()  { return juce::Colour(0xff9ca3af); }
+
+    static juce::Font uiFont(float h, bool bold = false)
+    {
+        return juce::Font(juce::FontOptions("Segoe UI", h, bold ? juce::Font::bold : juce::Font::plain));
+    }
+
+    static juce::String dirLabel(float deg)
+    {
+        float d = deg;
+        while (d > 180.0f) d -= 360.0f;
+        while (d < -180.0f) d += 360.0f;
+        float a = std::fabs(d);
+        if (a <= 45.0f) return juce::String(L"Tr\u01b0\u1edbc");
+        if (a >= 135.0f) return juce::String(L"Sau");
+        return d > 0.0f ? juce::String(L"Ph\u1ea3i") : juce::String(L"Tr\u00e1i");
+    }
+}
+
+//==============================================================================
+YmRadarDial::YmRadarDial()
+{
+    setMouseCursor(juce::MouseCursor::PointingHandCursor);
+}
+
+void YmRadarDial::paint(juce::Graphics& g)
+{
+    auto b = getLocalBounds().toFloat().reduced(2.0f);
+    const float r = juce::jmin(b.getWidth(), b.getHeight()) * 0.5f;
+    const auto c = b.getCentre();
+
+    g.setColour(juce::Colour(0xff0b0b0e));
+    g.fillEllipse(c.x - r, c.y - r, r * 2.0f, r * 2.0f);
+    g.setColour(ym_ui::cardLine());
+    g.drawEllipse(c.x - r, c.y - r, r * 2.0f, r * 2.0f, 1.2f);
+
+    // Inner guide ring
+    g.setColour(juce::Colour(0x446b7280));
+    float ir = r * 0.58f;
+    g.drawEllipse(c.x - ir, c.y - ir, ir * 2.0f, ir * 2.0f, 1.0f);
+    g.drawLine(c.x - r + 6.0f, c.y, c.x + r - 6.0f, c.y, 0.8f);
+    g.drawLine(c.x, c.y - r + 6.0f, c.x, c.y + r - 6.0f, 0.8f);
+
+    // Direction labels
+    g.setFont(ym_ui::uiFont(9.5f, true));
+    g.setColour(ym_ui::txtMuted());
+    g.drawText(juce::String(L"Tr\u01b0\u1edbc"), juce::Rectangle<float>(c.x - 22.0f, c.y - r + 3.0f, 44.0f, 12.0f), juce::Justification::centred);
+    g.drawText(juce::String(L"Sau"), juce::Rectangle<float>(c.x - 18.0f, c.y + r - 15.0f, 36.0f, 12.0f), juce::Justification::centred);
+    g.drawText("T", juce::Rectangle<float>(c.x - r + 4.0f, c.y - 6.0f, 14.0f, 12.0f), juce::Justification::centred);
+    g.drawText("P", juce::Rectangle<float>(c.x + r - 18.0f, c.y - 6.0f, 14.0f, 12.0f), juce::Justification::centred);
+
+    // Center head dot
+    g.setColour(juce::Colour(0xff1e1e26));
+    g.fillEllipse(c.x - 8.0f, c.y - 8.0f, 16.0f, 16.0f);
+    g.setColour(juce::Colour(0xff9ca3af));
+    g.drawEllipse(c.x - 8.0f, c.y - 8.0f, 16.0f, 16.0f, 1.3f);
+
+    // Orbit dot
+    const float rad = juce::degreesToRadians(angleDeg);
+    const float dr = r * 0.68f;
+    const float px = c.x + std::sin(rad) * dr;
+    const float py = c.y - std::cos(rad) * dr;
+
+    const auto dotCol = enabled3d ? ym_ui::accentRed() : juce::Colour(0xff6b7280);
+    g.setColour(dotCol.withAlpha(enabled3d ? 0.55f : 0.25f));
+    g.drawLine(c.x, c.y, px, py, 1.8f);
+
+    if (enabled3d)
+    {
+        g.setColour(dotCol.withAlpha(0.28f));
+        g.fillEllipse(px - 10.0f, py - 10.0f, 20.0f, 20.0f);
+    }
+    g.setColour(dotCol);
+    g.fillEllipse(px - 5.5f, py - 5.5f, 11.0f, 11.0f);
+    g.setColour(juce::Colours::white.withAlpha(0.85f));
+    g.drawEllipse(px - 5.5f, py - 5.5f, 11.0f, 11.0f, 1.2f);
+}
+
+void YmRadarDial::updateAngleFromPoint(juce::Point<float> p)
+{
+    auto c = getLocalBounds().toFloat().getCentre();
+    float dx = p.x - c.x;
+    float dy = p.y - c.y;
+    if (dx * dx + dy * dy < 9.0f) return;
+    float deg = juce::radiansToDegrees(std::atan2(dx, -dy));
+    if (onAngleDragged) onAngleDragged(deg);
+}
+
+void YmRadarDial::mouseDown(const juce::MouseEvent& e) { updateAngleFromPoint(e.position); }
+void YmRadarDial::mouseDrag(const juce::MouseEvent& e) { updateAngleFromPoint(e.position); }
+
+//==============================================================================
+YmStudioPanel::YmStudioPanel()
+{
+    setOpaque(false);
+
+    // 7 Quick preset buttons
+    for (int i = 0; i < ym_ui::kPresetCount; ++i)
+    {
+        auto* btn = new juce::TextButton(juce::String(ym_ui::kPresets[i].name));
+        btn->setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        btn->onClick = [this, i]() { applyPreset(i); };
+        addAndMakeVisible(btn);
+        presetBtns_.add(btn);
+    }
+
+    // Left Card: Swap L/R + Balance
+    lrTitle_.setText(juce::String(L"\u0110\u1ea3o loa Tr\u00e1i / Ph\u1ea3i & C\u00e2n b\u1eb1ng k\u00eanh"), juce::dontSendNotification);
+    lrTitle_.setFont(ym_ui::uiFont(12.5f, true));
+    lrTitle_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(lrTitle_);
+
+    swapBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    swapBtn_.onClick = [this]()
+    {
+        swapLr_ = !swapLr_;
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(swapBtn_);
+
+    balLabel_.setText(juce::String(L"C\u00e2n b\u1eb1ng loa (Balance)"), juce::dontSendNotification);
+    balLabel_.setFont(ym_ui::uiFont(11.5f));
+    balLabel_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(balLabel_);
+
+    balValue_.setFont(ym_ui::uiFont(11.5f, true));
+    balValue_.setJustificationType(juce::Justification::centredRight);
+    balValue_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(balValue_);
+
+    balSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    balSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    balSlider_.setRange(-100.0, 100.0, 1.0);
+    balSlider_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    balSlider_.onValueChange = [this]()
+    {
+        balance_ = static_cast<float>(balSlider_.getValue()) / 100.0f;
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(balSlider_);
+
+    auto setupQuickBtn = [this](juce::TextButton& b, float balVal)
+    {
+        b.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        b.onClick = [this, balVal]()
+        {
+            balance_ = balVal;
+            balSlider_.setValue(balVal * 100.0, juce::dontSendNotification);
+            writeIni();
+            syncUi();
+        };
+        addAndMakeVisible(b);
+    };
+    setupQuickBtn(testLeftBtn_, -1.0f);
+    setupQuickBtn(testCenterBtn_, 0.0f);
+    setupQuickBtn(testRightBtn_, 1.0f);
+    testCenterBtn_.setButtonText(juce::String(L"Gi\u1eefa (0%)"));
+
+    // Right Card: 3D / 8D Spatial
+    spTitle_.setText(juce::String(L"\u00c2m thanh kh\u00f4ng gian 3D / 8D"), juce::dontSendNotification);
+    spTitle_.setFont(ym_ui::uiFont(12.5f, true));
+    spTitle_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(spTitle_);
+
+    spAngleInfo_.setFont(ym_ui::uiFont(11.0f));
+    spAngleInfo_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(spAngleInfo_);
+
+    spToggleBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    spToggleBtn_.onClick = [this]()
+    {
+        spatialEnabled_ = !spatialEnabled_;
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(spToggleBtn_);
+
+    radar_.onAngleDragged = [this](float deg)
+    {
+        autoOrbit_ = false;
+        spatialEnabled_ = true;
+        manualAngle_ = juce::jlimit(-180.0f, 180.0f, std::round(deg));
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(radar_);
+
+    autoOrbitBtn_.setButtonText(juce::String(L"8D t\u1ef1 xoay"));
+    autoOrbitBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    autoOrbitBtn_.onClick = [this]()
+    {
+        autoOrbit_ = true;
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(autoOrbitBtn_);
+
+    fixedAngleBtn_.setButtonText(juce::String(L"G\u00f3c c\u1ed1 \u0111\u1ecbnh"));
+    fixedAngleBtn_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    fixedAngleBtn_.onClick = [this]()
+    {
+        autoOrbit_ = false;
+        writeIni();
+        syncUi();
+        updateTimerState();
+    };
+    addAndMakeVisible(fixedAngleBtn_);
+
+    spParamLabel_.setFont(ym_ui::uiFont(11.0f));
+    spParamLabel_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(spParamLabel_);
+
+    spParamValue_.setFont(ym_ui::uiFont(11.0f, true));
+    spParamValue_.setJustificationType(juce::Justification::centredRight);
+    spParamValue_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(spParamValue_);
+
+    spParamSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    spParamSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    spParamSlider_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    spParamSlider_.onValueChange = [this]()
+    {
+        if (autoOrbit_)
+        {
+            orbitSpeed_ = juce::jlimit(0.04f, 0.50f, static_cast<float>(spParamSlider_.getValue()));
+        }
+        else
+        {
+            manualAngle_ = juce::jlimit(-180.0f, 180.0f, static_cast<float>(spParamSlider_.getValue()));
+        }
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(spParamSlider_);
+
+    roomLabel_.setText(juce::String(L"\u0110\u1ed9 s\u00e2u ph\u00f2ng (Reverb 3D)"), juce::dontSendNotification);
+    roomLabel_.setFont(ym_ui::uiFont(11.0f));
+    roomLabel_.setColour(juce::Label::textColourId, ym_ui::txtMuted());
+    addAndMakeVisible(roomLabel_);
+
+    roomValue_.setFont(ym_ui::uiFont(11.0f, true));
+    roomValue_.setJustificationType(juce::Justification::centredRight);
+    roomValue_.setColour(juce::Label::textColourId, ym_ui::txtMain());
+    addAndMakeVisible(roomValue_);
+
+    roomSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    roomSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    roomSlider_.setRange(100.0, 160.0, 1.0);
+    roomSlider_.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    roomSlider_.onValueChange = [this]()
+    {
+        roomWidth_ = static_cast<float>(roomSlider_.getValue()) / 100.0f;
+        writeIni();
+        syncUi();
+    };
+    addAndMakeVisible(roomSlider_);
+
+    loadIni();
+    syncUi();
+    updateTimerState();
+}
+
+YmStudioPanel::~YmStudioPanel()
+{
+    stopTimer();
+}
+
+juce::File YmStudioPanel::getIniFile()
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("FxSound").getChildFile("ymusic_dsp.ini");
+}
+
+void YmStudioPanel::syncFromIni()
+{
+    loadIni();
+    syncUi();
+    updateTimerState();
+}
+
+void YmStudioPanel::loadIni()
+{
+    auto f = getIniFile();
+    if (!f.existsAsFile()) return;
+    juce::StringArray lines;
+    f.readLines(lines);
+    for (auto& raw : lines)
+    {
+        auto line = raw.trim();
+        if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+        int eq = line.indexOfChar('=');
+        if (eq <= 0) continue;
+        auto k = line.substring(0, eq).trim();
+        auto v = line.substring(eq + 1).trim();
+        if (k == "swap_lr") swapLr_ = (v.getIntValue() != 0);
+        else if (k == "balance") balance_ = juce::jlimit(-1.0f, 1.0f, v.getFloatValue());
+        else if (k == "spatial_enabled") spatialEnabled_ = (v.getIntValue() != 0);
+        else if (k == "auto_orbit") autoOrbit_ = (v.getIntValue() != 0);
+        else if (k == "orbit_speed") orbitSpeed_ = juce::jlimit(0.04f, 0.50f, v.getFloatValue());
+        else if (k == "manual_angle") manualAngle_ = juce::jlimit(-180.0f, 180.0f, v.getFloatValue());
+        else if (k == "room_width") roomWidth_ = juce::jlimit(1.0f, 1.6f, v.getFloatValue());
+    }
+}
+
+void YmStudioPanel::writeIni()
+{
+    auto f = getIniFile();
+    f.getParentDirectory().createDirectory();
+    juce::String out;
+    out << "swap_lr=" << (swapLr_ ? 1 : 0) << "\r\n"
+        << "balance=" << juce::String(balance_, 2) << "\r\n"
+        << "spatial_enabled=" << (spatialEnabled_ ? 1 : 0) << "\r\n"
+        << "auto_orbit=" << (autoOrbit_ ? 1 : 0) << "\r\n"
+        << "orbit_speed=" << juce::String(orbitSpeed_, 2) << "\r\n"
+        << "manual_angle=" << juce::String(std::round(manualAngle_), 0) << "\r\n"
+        << "room_width=" << juce::String(roomWidth_, 2) << "\r\n";
+    f.replaceWithText(out, false, false, "\r\n");
+}
+
+void YmStudioPanel::syncUi()
+{
+    // Preset buttons
+    for (int i = 0; i < presetBtns_.size(); ++i)
+    {
+        bool act = (i == activePreset_);
+        presetBtns_[i]->setColour(juce::TextButton::buttonColourId, act ? ym_ui::accentRed().withAlpha(0.22f) : ym_ui::btnDark());
+        presetBtns_[i]->setColour(juce::TextButton::textColourOffId, act ? ym_ui::accentRed() : ym_ui::txtMain());
+    }
+
+    // Swap button
+    swapBtn_.setButtonText(swapLr_
+        ? juce::String(L"\u21c4  \u0110ang \u0111\u1ea3o loa Tr\u00e1i \u2194 Ph\u1ea3i   [B\u1eacT]")
+        : juce::String(L"\u21c4  \u0110\u1ea3o loa Tr\u00e1i \u2194 Ph\u1ea3i   [T\u1eaeT]"));
+    swapBtn_.setColour(juce::TextButton::buttonColourId, swapLr_ ? ym_ui::accentRed() : ym_ui::btnDark());
+    swapBtn_.setColour(juce::TextButton::textColourOffId, swapLr_ ? juce::Colours::white : ym_ui::txtMain());
+
+    // Balance
+    balSlider_.setValue(std::round(balance_ * 100.0f), juce::dontSendNotification);
+    int pct = static_cast<int>(std::round(balance_ * 100.0f));
+    if (pct == 0) balValue_.setText(juce::String(L"Gi\u1eefa (0%)"), juce::dontSendNotification);
+    else if (pct < 0) balValue_.setText(juce::String(L"Tr\u00e1i ") + juce::String(std::abs(pct)) + "%", juce::dontSendNotification);
+    else balValue_.setText(juce::String(L"Ph\u1ea3i ") + juce::String(pct) + "%", juce::dontSendNotification);
+
+    testLeftBtn_.setButtonText(swapLr_ ? juce::String(L"K\u00eanh T \u2192 ra P") : juce::String(L"K\u00eanh T (Tr\u00e1i)"));
+    testRightBtn_.setButtonText(swapLr_ ? juce::String(L"K\u00eanh P \u2192 ra T") : juce::String(L"K\u00eanh P (Ph\u1ea3i)"));
+    testLeftBtn_.setColour(juce::TextButton::buttonColourId, ym_ui::btnDark());
+    testCenterBtn_.setColour(juce::TextButton::buttonColourId, ym_ui::btnDark());
+    testRightBtn_.setColour(juce::TextButton::buttonColourId, ym_ui::btnDark());
+
+    // Spatial toggle
+    spToggleBtn_.setButtonText(spatialEnabled_ ? juce::String(L"3D \u0111ang B\u1eacT") : juce::String(L"B\u1eadt 3D / 8D"));
+    spToggleBtn_.setColour(juce::TextButton::buttonColourId, spatialEnabled_ ? ym_ui::accentRed() : ym_ui::btnDark());
+    spToggleBtn_.setColour(juce::TextButton::textColourOffId, spatialEnabled_ ? juce::Colours::white : ym_ui::txtMain());
+
+    // Mode buttons
+    autoOrbitBtn_.setColour(juce::TextButton::buttonColourId, autoOrbit_ ? ym_ui::accentRed().withAlpha(0.22f) : ym_ui::btnDark());
+    autoOrbitBtn_.setColour(juce::TextButton::textColourOffId, autoOrbit_ ? ym_ui::accentRed() : ym_ui::txtMuted());
+    fixedAngleBtn_.setColour(juce::TextButton::buttonColourId, !autoOrbit_ ? ym_ui::accentRed().withAlpha(0.22f) : ym_ui::btnDark());
+    fixedAngleBtn_.setColour(juce::TextButton::textColourOffId, !autoOrbit_ ? ym_ui::accentRed() : ym_ui::txtMuted());
+
+    // Speed or Fixed Angle slider
+    if (autoOrbit_)
+    {
+        spParamLabel_.setText(juce::String(L"T\u1ed1c \u0111\u1ed9 xoay v\u00f2ng 8D"), juce::dontSendNotification);
+        float sec = orbitSpeed_ > 0.001f ? (1.0f / orbitSpeed_) : 7.1f;
+        spParamValue_.setText(juce::String(sec, 1) + juce::String(L"s / v\u00f2ng"), juce::dontSendNotification);
+        spParamSlider_.setRange(0.04, 0.50, 0.01);
+        spParamSlider_.setValue(orbitSpeed_, juce::dontSendNotification);
+    }
+    else
+    {
+        spParamLabel_.setText(juce::String(L"G\u00f3c c\u1ed1 \u0111\u1ecbnh"), juce::dontSendNotification);
+        int deg = static_cast<int>(std::round(manualAngle_));
+        spParamValue_.setText((deg > 0 ? "+" : "") + juce::String(deg) + juce::String(L"\u00b0"), juce::dontSendNotification);
+        spParamSlider_.setRange(-180.0, 180.0, 1.0);
+        spParamSlider_.setValue(manualAngle_, juce::dontSendNotification);
+    }
+
+    // Room width
+    roomSlider_.setValue(std::round(roomWidth_ * 100.0f), juce::dontSendNotification);
+    int roomPct = static_cast<int>(std::round(((roomWidth_ - 1.0f) / 0.60f) * 100.0f));
+    roomValue_.setText(juce::String(juce::jlimit(0, 100, roomPct)) + "%", juce::dontSendNotification);
+
+    // Radar
+    radar_.enabled3d = spatialEnabled_;
+    radar_.autoOrbit = autoOrbit_;
+    float displayDeg = autoOrbit_ ? juce::radiansToDegrees(static_cast<float>(animPhaseRad_)) : manualAngle_;
+    while (displayDeg > 180.0f) displayDeg -= 360.0f;
+    while (displayDeg < -180.0f) displayDeg += 360.0f;
+    radar_.angleDeg = displayDeg;
+    spAngleInfo_.setText(ym_ui::dirLabel(displayDeg) + "  " + (displayDeg > 0 ? "+" : "") + juce::String(static_cast<int>(std::round(displayDeg))) + juce::String(L"\u00b0"), juce::dontSendNotification);
+    radar_.repaint();
+}
+
+void YmStudioPanel::updateTimerState()
+{
+    if (spatialEnabled_ && autoOrbit_)
+    {
+        if (!isTimerRunning()) startTimerHz(30);
+    }
+    else
+    {
+        stopTimer();
+    }
+}
+
+void YmStudioPanel::timerCallback()
+{
+    if (!spatialEnabled_ || !autoOrbit_) return;
+    animPhaseRad_ += (2.0 * juce::MathConstants<double>::pi * orbitSpeed_) / 30.0;
+    if (animPhaseRad_ >= 2.0 * juce::MathConstants<double>::pi)
+        animPhaseRad_ -= 2.0 * juce::MathConstants<double>::pi;
+
+    float deg = juce::radiansToDegrees(static_cast<float>(animPhaseRad_));
+    if (deg > 180.0f) deg -= 360.0f;
+    radar_.angleDeg = deg;
+    spAngleInfo_.setText(ym_ui::dirLabel(deg) + "  " + (deg > 0 ? "+" : "") + juce::String(static_cast<int>(std::round(deg))) + juce::String(L"\u00b0"), juce::dontSendNotification);
+    radar_.repaint();
+}
+
+void YmStudioPanel::applyPreset(int idx)
+{
+    if (idx < 0 || idx >= ym_ui::kPresetCount) return;
+    activePreset_ = idx;
+    const auto& p = ym_ui::kPresets[idx];
+    auto& ctrl = FxController::getInstance();
+
+    ctrl.setEffectValue(FxEffects::Fidelity, p.fx[0]);
+    ctrl.setEffectValue(FxEffects::Ambience, p.fx[1]);
+    ctrl.setEffectValue(FxEffects::Surround, p.fx[2]);
+    ctrl.setEffectValue(FxEffects::DynamicBoost, p.fx[3]);
+    ctrl.setEffectValue(FxEffects::Bass, p.fx[4]);
+
+    int nb = ctrl.getNumEqBands();
+    for (int i = 0; i < nb; ++i)
+    {
+        float f = ctrl.getEqBandFrequency(i);
+        float db = juce::jlimit(-12.0f, 12.0f, std::round(ym_ui::interpDb(f, p.bands)));
+        ctrl.setEqBandBoostCut(i, db);
+    }
+
+    syncUi();
+    if (onPresetApplied) onPresetApplied();
+}
+
+void YmStudioPanel::paint(juce::Graphics& g)
+{
+    // Left Card
+    g.setColour(ym_ui::cardBg());
+    g.fillRoundedRectangle(0.0f, 38.0f, 438.0f, 150.0f, 8.0f);
+    g.setColour(ym_ui::cardLine());
+    g.drawRoundedRectangle(0.5f, 38.5f, 437.0f, 149.0f, 8.0f, 1.0f);
+
+    // Right Card
+    g.setColour(ym_ui::cardBg());
+    g.fillRoundedRectangle(452.0f, 38.0f, 508.0f, 150.0f, 8.0f);
+    g.setColour(ym_ui::cardLine());
+    g.drawRoundedRectangle(452.5f, 38.5f, 507.0f, 149.0f, 8.0f, 1.0f);
+}
+
+void YmStudioPanel::resized()
+{
+    // Top preset strip
+    const int n = presetBtns_.size();
+    if (n > 0)
+    {
+        const int gap = 6;
+        const int bw = (getWidth() - gap * (n - 1)) / n;
+        for (int i = 0; i < n; ++i)
+            presetBtns_[i]->setBounds(i * (bw + gap), 0, bw, 30);
+    }
+
+    // Left Card
+    lrTitle_.setBounds(14, 46, 360, 18);
+    swapBtn_.setBounds(14, 68, 410, 30);
+    balLabel_.setBounds(14, 104, 220, 16);
+    balValue_.setBounds(264, 104, 160, 16);
+    balSlider_.setBounds(8, 120, 422, 24);
+    testLeftBtn_.setBounds(14, 150, 150, 26);
+    testCenterBtn_.setBounds(172, 150, 94, 26);
+    testRightBtn_.setBounds(274, 150, 150, 26);
+
+    // Right Card (offset x=452)
+    const int rx = 452;
+    spTitle_.setBounds(rx + 14, 46, 228, 22);
+    spAngleInfo_.setBounds(rx + 236, 48, 114, 18);
+    spToggleBtn_.setBounds(rx + 358, 44, 136, 26);
+
+    radar_.setBounds(rx + 14, 76, 104, 104);
+
+    autoOrbitBtn_.setBounds(rx + 132, 76, 116, 24);
+    fixedAngleBtn_.setBounds(rx + 256, 76, 116, 24);
+
+    spParamLabel_.setBounds(rx + 132, 106, 220, 16);
+    spParamValue_.setBounds(rx + 362, 106, 130, 16);
+    spParamSlider_.setBounds(rx + 126, 120, 372, 22);
+
+    roomLabel_.setBounds(rx + 132, 145, 220, 16);
+    roomValue_.setBounds(rx + 362, 145, 130, 16);
+    roomSlider_.setBounds(rx + 126, 159, 372, 22);
+}
+
+//==============================================================================
+FxProView::FxProView() : tool_tip_(this)
+{
+    addAndMakeVisible(audio_controls_);
+    addAndMakeVisible(equalizer_);
+    addChildComponent(visualizer_);
+    addAndMakeVisible(ym_panel_);
+
+    ym_panel_.onPresetApplied = [this]()
+    {
+        audio_controls_.update();
+        equalizer_.update();
+    };
+
+    equalizer_.addMouseListener(this, true);
+    audio_controls_.addMouseListener(this, true);
+
+    auto& theme = dynamic_cast<LookAndFeel_V4&>(getLookAndFeel());
+
+    tool_tip_.setColour(TooltipWindow::ColourIds::textColourId, theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::defaultText));
+    tool_tip_.setOpaque(false);
+
+    setOpaque(false);
+    setSize(WIDTH, HEIGHT);
+}
+
+void FxProView::startVisualizer()
+{
+    visualizer_.setVisible(false);
+}
+
+void FxProView::pauseVisualizer()
+{
+    visualizer_.pause();
+}
+
+void FxProView::update()
+{
+    audio_controls_.update();
+    equalizer_.update();
+
+    visualizer_.calcGradient();
+
+    if (FxController::getInstance().isAudioProcessing())
+    {
+        visualizer_.reset();
+    }
+
+    visualizer_.setVisible(false);
+    visualizer_.pause();
+    setSize(WIDTH, HEIGHT + 20);
+    resized();
+    equalizer_.showValues(true);
+    audio_controls_.showValues(true);
+}
+
+void FxProView::setLookAndFeel()
+{
+    audio_controls_.setLookAndFeel();
+}
+
+void FxProView::resized()
+{
+    auto component_bounds = juce::Rectangle<int>(PRESET_LIST_X, LIST_Y, LIST_WIDTH, LIST_HEIGHT);
+    preset_list_.setBounds(component_bounds);
+
+    component_bounds = juce::Rectangle<int>(OUTPUT_LIST_X, LIST_Y, LIST_WIDTH, LIST_HEIGHT);
+    endpoint_list_.setBounds(component_bounds);
+
+    auto visualizer_offset = 0;
+    if (visualizer_.isVisible())
+    {
+        visualizer_.setBounds(40, preset_list_.getBottom() + 20, visualizer_.getWidth(), visualizer_.getHeight());
+        visualizer_offset = visualizer_.getHeight() + 20;
+    }
+
+    audio_controls_.setBounds(audio_controls_.getBounds().withX(AUDIO_X).withY(AUDIO_Y + visualizer_offset));
+    equalizer_.setBounds(equalizer_.getBounds().withX(audio_controls_.getRight() + 16).withY(AUDIO_Y + visualizer_offset));
+
+    int panelY = juce::jmax(audio_controls_.getBottom(), equalizer_.getBottom()) + 12;
+    ym_panel_.setBounds(40, panelY, 960, YM_PANEL_H - 2);
+}
+
+void FxProView::paint(Graphics& g)
+{
+    auto& theme = dynamic_cast<LookAndFeel_V4&>(getLookAndFeel());
+
+    auto visualizer_offset = 0;
+    if (visualizer_.isVisible())
+    {
+        visualizer_offset = visualizer_.getHeight() + 20;
+    }
+
+    g.setFillType(FillType(theme.getCurrentColourScheme().getUIColour(LookAndFeel_V4::ColourScheme::windowBackground)));
+    g.fillAll();
+
+    float cardH = static_cast<float>(ym_panel_.getBottom() > 0 ? (ym_panel_.getBottom() - 4) : (347 + visualizer_offset + YM_PANEL_H));
+    g.setFillType(FillType(Colour(FXCOLOR(PanelBackground)).withAlpha(0.2f)));
+    g.fillRoundedRectangle(20.0f, 16.0f, 1000.0f, cardH, 8.0f);
+
+    auto enable_controls = FxModel::getModel().getPowerState();
+
+    preset_list_.setEnabled(enable_controls);
+    audio_controls_.setEnabled(enable_controls);
+    equalizer_.setEnabled(enable_controls);
+    visualizer_.setEnabled(enable_controls);
+    ym_panel_.setEnabled(enable_controls);
+}
+
+void FxProView::comboBoxChanged(ComboBox* combobox)
+{
+    FxView::comboBoxChanged(combobox);
+}
+
+void FxProView::modelChanged(FxModel::Event model_event)
+{
+    FxView::modelChanged(model_event);
+
+    if (model_event == FxModel::Event::PresetSelected)
+    {
+        update();
+    }
+}
+
+void FxProView::mouseEnter(const MouseEvent& mouse_event)
+{
+    FxView::mouseEnter(mouse_event);
+}
+
+void FxProView::mouseExit(const MouseEvent& mouse_event)
+{
+    FxView::mouseEnter(mouse_event);
+}
+
+===== fxsound\Source\GUI\FxVisualizer.h =====
+#pragma once
+
+#include <JuceHeader.h>
+#include <array>
+
+#if JUCE_MAJOR_VERSION >= 8
+class FxVisualizer : public Component
+#else
+class FxVisualizer : public AnimatedAppComponent
+#endif
+{
+public:
+    FxVisualizer();
+
+    void start();
+    void pause();
+    void reset();
+#if JUCE_MAJOR_VERSION >= 8
+    void update();
+#else
+    void update() override;
+#endif
+    void calcGradient();
+
+private:
+    static constexpr int WIDTH = 960;
+    static constexpr int HEIGHT = 120;
+    static constexpr int NUM_BARS = 40;
+    static constexpr int NUM_SPARKS = 36;
+
+    void paint(Graphics& g) override;
+    void enablementChanged() override;
+    void lookAndFeelChanged() override;
+
+    Array<float> band_values_;
+    std::array<float, NUM_BARS> levels_{};
+    std::array<float, NUM_BARS> peaks_{};
+    std::array<int, NUM_BARS> hold_{};
+    double phase_ = 0.0;
+    double last_frame_time_ = 0.0;
+    ColourGradient gradient_;
+
+#if JUCE_MAJOR_VERSION >= 8
+    std::unique_ptr<juce::VBlankAttachment> vblank_listener_;
+#endif
+};
+
+===== fxsound\Source\GUI\FxVisualizer.cpp =====
+#include "FxVisualizer.h"
+#include "FxController.h"
+#include "FxTheme.h"
+#include <cmath>
+
+namespace ym_neon
+{
+    static juce::Colour rainbow(float t)
+    {
+        t = juce::jlimit(0.0f, 1.0f, t);
+        struct Stop { float p; juce::uint8 r, g, b; };
+        static const Stop kStops[] = {
+            { 0.00f, 0x9b, 0x1c, 0xff }, // Violet
+            { 0.16f, 0xff, 0x14, 0xa8 }, // Magenta
+            { 0.30f, 0xff, 0x22, 0x38 }, // Crimson Red
+            { 0.45f, 0xff, 0x8c, 0x00 }, // Amber Orange
+            { 0.58f, 0xff, 0xe8, 0x00 }, // Electric Gold
+            { 0.72f, 0x18, 0xff, 0x72 }, // Neon Green
+            { 0.86f, 0x00, 0xe5, 0xff }, // Cyan
+            { 1.00f, 0x1e, 0x78, 0xff }  // Hyper Blue
+        };
+        for (int i = 0; i < 7; ++i)
+        {
+            if (t >= kStops[i].p && t <= kStops[i + 1].p)
+            {
+                float f = (t - kStops[i].p) / (kStops[i + 1].p - kStops[i].p);
+                return juce::Colour::fromRGB(
+                    static_cast<juce::uint8>(kStops[i].r + (kStops[i + 1].r - kStops[i].r) * f),
+                    static_cast<juce::uint8>(kStops[i].g + (kStops[i + 1].g - kStops[i].g) * f),
+                    static_cast<juce::uint8>(kStops[i].b + (kStops[i + 1].b - kStops[i].b) * f));
+            }
+        }
+        return juce::Colour(0xff1e78ff);
+    }
+
+    static void addRainbowStops(juce::ColourGradient& grad, float alpha)
+    {
+        grad.addColour(0.16, juce::Colour(0xffff14a8).withAlpha(alpha));
+        grad.addColour(0.30, juce::Colour(0xffff2238).withAlpha(alpha));
+        grad.addColour(0.45, juce::Colour(0xffff8c00).withAlpha(alpha));
+        grad.addColour(0.58, juce::Colour(0xffffe800).withAlpha(alpha));
+        grad.addColour(0.72, juce::Colour(0xff18ff72).withAlpha(alpha));
+        grad.addColour(0.86, juce::Colour(0xff00e5ff).withAlpha(alpha));
+    }
+}
+
+FxVisualizer::FxVisualizer()
+{
+    band_values_.resize(FxController::NUM_SPECTRUM_BANDS);
+    reset();
+
+#if JUCE_MAJOR_VERSION >= 8
+    start();
+#else
+    calcGradient();
+    setFramesPerSecond(60);
+#endif
+
+    setOpaque(true);
+    setSize(WIDTH, HEIGHT);
+}
+
+void FxVisualizer::start()
+{
+    calcGradient();
+#if JUCE_MAJOR_VERSION >= 8
+    if (vblank_listener_ == nullptr)
+    {
+        vblank_listener_ = std::make_unique<juce::VBlankAttachment>(
+            this,
+            [this](double timestamp)
+            {
+                if (!isShowing()) return;
+                constexpr double fps = 1.0 / 60.0;
+                if (timestamp - last_frame_time_ >= fps)
+                {
+                    last_frame_time_ = timestamp;
+                    update();
+                    repaint();
+                }
+            });
+    }
+#else
+    setFramesPerSecond(60);
+#endif
+}
+
+void FxVisualizer::pause()
+{
+    calcGradient();
+    reset();
+    repaint();
+#if JUCE_MAJOR_VERSION < 8
+    setFramesPerSecond(15);
+#endif
+}
+
+void FxVisualizer::reset()
+{
+    levels_.fill(0.0f);
+    peaks_.fill(0.0f);
+    hold_.fill(0);
+}
+
+void FxVisualizer::update()
+{
+    phase_ += 0.045;
+    if (phase_ > 628.31853) phase_ -= 628.31853;
+
+    const bool processing = isEnabled() && FxController::getInstance().isAudioProcessing();
+    if (processing)
+        FxController::getInstance().getSpectrumBandValues(band_values_);
+
+    const int nSrc = band_values_.size();
+    for (int i = 0; i < NUM_BARS; ++i)
+    {
+        const float norm = static_cast<float>(i) / static_cast<float>(NUM_BARS - 1);
+        float target = 0.0f;
+
+        if (processing && nSrc > 0)
+        {
+            float pos = norm * static_cast<float>(juce::jmax(1, nSrc - 1));
+            int i0 = juce::jlimit(0, nSrc - 1, static_cast<int>(pos));
+            int i1 = juce::jlimit(0, nSrc - 1, i0 + 1);
+            float frac = pos - static_cast<float>(i0);
+            float v0 = (band_values_[i0] >= 0.0f && band_values_[i0] <= 1.0f) ? band_values_[i0] : 0.0f;
+            float v1 = (band_values_[i1] >= 0.0f && band_values_[i1] <= 1.0f) ? band_values_[i1] : 0.0f;
+            float raw = v0 * (1.0f - frac) + v1 * frac;
+            float lift = 1.08f + 0.65f * norm;
+            target = juce::jlimit(0.0f, 1.0f, std::pow(raw * lift, 0.72f));
+        }
+
+        // Gentle alive breathing ripple even before music peaks hit
+        if (isEnabled() && target < 0.04f)
+        {
+            float idle = 0.05f + 0.035f * (0.5f + 0.5f * std::sin(static_cast<float>(phase_) * 1.4f + norm * 9.0f));
+            target = juce::jmax(target, idle);
+        }
+
+        float cur = levels_[i];
+        cur += (target - cur) * ((target > cur) ? 0.62f : 0.16f);
+        levels_[i] = juce::jlimit(0.0f, 1.0f, cur);
+
+        if (cur >= peaks_[i]) { peaks_[i] = cur; hold_[i] = 16; }
+        else if (hold_[i] > 0) { hold_[i] -= 1; }
+        else { peaks_[i] = juce::jmax(0.0f, peaks_[i] - 0.022f); }
+    }
+}
+
+void FxVisualizer::paint(Graphics& g)
+{
+    const float W = static_cast<float>(getWidth());
+    const float H = static_cast<float>(getHeight());
+    const float baseY = H * 0.68f;
+    const float maxUp = baseY - 8.0f;
+    const float maxDown = H - baseY - 2.0f;
+    const bool enabled = isEnabled();
+
+    // 1. Rich obsidian background with subtle ambient rainbow glow
+    g.fillAll(juce::Colour(0xff030306));
+    if (enabled)
+    {
+        juce::ColourGradient ambL(juce::Colour(0x389b1cff), W * 0.15f, baseY, juce::Colours::transparentBlack, W * 0.42f, 0.0f, true);
+        g.setGradientFill(ambL); g.fillAll();
+        juce::ColourGradient ambC(juce::Colour(0x30ff9900), W * 0.50f, baseY, juce::Colours::transparentBlack, W * 0.50f, 0.0f, true);
+        g.setGradientFill(ambC); g.fillAll();
+        juce::ColourGradient ambR(juce::Colour(0x3400e5ff), W * 0.85f, baseY, juce::Colours::transparentBlack, W * 0.58f, 0.0f, true);
+        g.setGradientFill(ambR); g.fillAll();
+    }
+
+    // 2. Thin glowing glass neon spectrum bars + hot caps + mirror reflection
+    const float padX = 16.0f;
+    const float innerW = W - padX * 2.0f;
+    const float stepX = innerW / static_cast<float>(NUM_BARS);
+    const float barW = juce::jmax(3.0f, stepX * 0.44f);
+
+    for (int i = 0; i < NUM_BARS; ++i)
+    {
+        const float t = static_cast<float>(i) / static_cast<float>(NUM_BARS - 1);
+        const float lvl = enabled ? levels_[i] : 0.04f;
+        const float pk  = enabled ? peaks_[i]  : 0.04f;
+        const float cx = padX + (static_cast<float>(i) + 0.5f) * stepX;
+        const float bx = cx - barW * 0.5f;
+        const float hUp = juce::jmax(3.0f, lvl * maxUp);
+        const float topY = baseY - hUp;
+
+        const juce::Colour col = enabled ? ym_neon::rainbow(t) : juce::Colour(0xff4c4e59);
+
+        // Glass bar fill
+        juce::ColourGradient barGrad(col.withAlpha(0.60f), bx, topY, col.withAlpha(0.06f), bx, baseY, false);
+        g.setGradientFill(barGrad);
+        g.fillRoundedRectangle(bx, topY, barW, hUp, 1.5f);
+
+        // Crisp neon glass edge
+        g.setColour(col.withAlpha(enabled ? 0.88f : 0.30f));
+        g.drawRoundedRectangle(bx, topY, barW, hUp, 1.5f, 1.0f);
+
+        // Hot white-core glowing cap at top of bar
+        if (enabled && lvl > 0.06f)
+        {
+            g.setColour(col.withAlpha(0.45f));
+            g.fillRect(bx - 1.5f, topY - 1.5f, barW + 3.0f, 4.0f);
+            g.setColour(juce::Colours::white.withAlpha(0.92f));
+            g.fillRect(bx, topY, barW, 1.6f);
+        }
+
+        // Peak spark line
+        if (enabled && pk > lvl + 0.05f)
+        {
+            float py = baseY - pk * maxUp;
+            g.setColour(col.interpolatedWith(juce::Colours::white, 0.55f).withAlpha(0.9f));
+            g.fillRect(bx, py, barW, 1.4f);
+        }
+
+        // Mirror reflection below baseY
+        const float hDn = juce::jmin(maxDown, hUp * 0.42f);
+        juce::ColourGradient refGrad(col.withAlpha(0.28f), bx, baseY + 1.0f, col.withAlpha(0.0f), bx, baseY + hDn + 1.0f, false);
+        g.setGradientFill(refGrad);
+        g.fillRect(bx, baseY + 1.0f, barW, hDn);
+    }
+
+    // 3. Smooth multi-layered glowing ribbon wave (just like the reference image!)
+    auto buildWave = [&](float ampScale, float freq, float phaseMul, float phaseOff, bool mirror)
+    {
+        juce::Path p;
+        const int segs = 96;
+        for (int s = 0; s <= segs; ++s)
+        {
+            const float u = static_cast<float>(s) / static_cast<float>(segs);
+            const float fx = u * static_cast<float>(NUM_BARS - 1);
+            const int i0 = juce::jlimit(0, NUM_BARS - 1, static_cast<int>(fx));
+            const int i1 = juce::jlimit(0, NUM_BARS - 1, i0 + 1);
+            const float fr = fx - static_cast<float>(i0);
+            const float env = (enabled ? (levels_[i0] * (1.0f - fr) + levels_[i1] * fr) : 0.05f);
+
+            const float swell = 0.55f + 0.45f * std::sin(u * freq + static_cast<float>(phase_) * phaseMul + phaseOff);
+            const float h = (0.14f + env * 0.86f) * swell * maxUp * ampScale;
+            const float px = padX + u * innerW;
+            const float py = mirror ? (baseY + juce::jmin(maxDown, h * 0.50f)) : (baseY - h);
+
+            if (s == 0) p.startNewSubPath(px, py);
+            else p.lineTo(px, py);
+        }
+        return p;
+    };
+
+    // Build filled main wave & mirrored reflection
+    auto waveBack = buildWave(0.62f, 11.5f, 1.35f, 0.9f, false);
+    auto waveMain = buildWave(0.76f,  9.2f, 1.70f, 0.0f, false);
+    auto waveRefl = buildWave(0.76f,  9.2f, 1.70f, 0.0f, true);
+
+    juce::Path waveFill = waveMain;
+    waveFill.lineTo(padX + innerW, baseY);
+    waveFill.lineTo(padX, baseY);
+    waveFill.closeSubPath();
+
+    juce::Path reflFill = waveRefl;
+    reflFill.lineTo(padX + innerW, baseY);
+    reflFill.lineTo(padX, baseY);
+    reflFill.closeSubPath();
+
+    juce::ColourGradient hFill(juce::Colour(0x559b1cff), padX, baseY, juce::Colour(0x551e78ff), padX + innerW, baseY, false);
+    if (enabled) ym_neon::addRainbowStops(hFill, 0.36f);
+    g.setGradientFill(hFill);
+    g.fillPath(waveFill);
+
+    juce::ColourGradient rFill(juce::Colour(0x2e9b1cff), padX, baseY, juce::Colour(0x2e1e78ff), padX + innerW, baseY, false);
+    if (enabled) ym_neon::addRainbowStops(rFill, 0.18f);
+    g.setGradientFill(rFill);
+    g.fillPath(reflFill);
+
+    // Subtle secondary neon mesh wave
+    juce::ColourGradient hBack(juce::Colour(0x889b1cff), padX, baseY, juce::Colour(0x881e78ff), padX + innerW, baseY, false);
+    if (enabled) ym_neon::addRainbowStops(hBack, 0.55f);
+    g.setGradientFill(hBack);
+    g.strokePath(waveBack, juce::PathStrokeType(1.1f));
+
+    // Luminous bloom halo + razor-sharp white-hot wave crest
+    juce::ColourGradient hGlow(juce::Colour(0xff9b1cff), padX, baseY, juce::Colour(0xff1e78ff), padX + innerW, baseY, false);
+    if (enabled) ym_neon::addRainbowStops(hGlow, 0.65f);
+    g.setGradientFill(hGlow);
+    g.strokePath(waveMain, juce::PathStrokeType(4.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.strokePath(waveRefl, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    g.setColour(juce::Colours::white.withAlpha(enabled ? 0.90f : 0.25f));
+    g.strokePath(waveMain, juce::PathStrokeType(1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // 4. Shimmering stardust particles dancing above peaks
+    if (enabled)
+    {
+        for (int k = 0; k < NUM_SPARKS; ++k)
+        {
+            const float seed = static_cast<float>(k) * 1.73205f;
+            const float u = std::fmod(seed * 0.61803f, 1.0f);
+            const int bi = juce::jlimit(0, NUM_BARS - 1, static_cast<int>(u * (NUM_BARS - 1)));
+            const float energy = levels_[bi];
+            const float lift = std::fmod(static_cast<float>(phase_) * 0.18f + seed * 0.37f, 1.0f);
+            const float px = padX + u * innerW + std::sin(static_cast<float>(phase_) + seed) * 4.0f;
+            const float py = baseY - (0.10f + energy * 0.65f + lift * 0.30f) * maxUp;
+            const float sz = (k % 3 == 0) ? 2.0f : 1.3f;
+            const float a = (1.0f - lift) * (0.28f + energy * 0.65f);
+            g.setColour(ym_neon::rainbow(u).interpolatedWith(juce::Colours::white, 0.55f).withAlpha(a));
+            g.fillEllipse(px - sz * 0.5f, py - sz * 0.5f, sz, sz);
+        }
+    }
+
+    // Precision horizon glass line + dark frame
+    juce::ColourGradient hBase(juce::Colour(0x669b1cff), padX, baseY, juce::Colour(0x661e78ff), padX + innerW, baseY, false);
+    if (enabled) ym_neon::addRainbowStops(hBase, 0.45f);
+    g.setGradientFill(hBase);
+    g.fillRect(padX, baseY, innerW, 1.0f);
+
+    g.setColour(juce::Colour(0xff222430));
+    g.drawRoundedRectangle(0.5f, 0.5f, W - 1.0f, H - 1.0f, 8.0f, 1.0f);
+}
+
+void FxVisualizer::enablementChanged()
+{
+    if (isEnabled()) start();
+    else { pause(); reset(); }
+}
+
+void FxVisualizer::lookAndFeelChanged()
+{
+    calcGradient();
+    repaint();
+}
+
+void FxVisualizer::calcGradient()
+{
+    gradient_ = ColourGradient(Colour(0xff9b1cff), 0.0f, 0.0f, Colour(0xff1e78ff), static_cast<float>(WIDTH), 0.0f, false);
+}
+
+===== fxsound\Source\GUI\FxController.h =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+
+Contributors:
+	www.theremino.com (2025)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include <JuceHeader.h>
+#include <functional>
+#include "FxModel.h"
+#include "FxTheme.h"
+#include "FxAudioControls.h"
+#include "../Source/Utils/Settings/Settings.h"
+#include "../Source/Utils/Settings/DeviceConfig.h"
+#include "AudioPassthru.h"
+#include "DfxDsp.h"
+#include <wtsapi32.h>
+
+using namespace FxSound;
+
+class FxMainWindow;
+class FxWindow;
+class FxSystemTrayView;
+
+enum ViewType { Lite = 1, Pro = 2 };
+
+class FxController : public Timer, public DeletedAtShutdown, private AudioPassthruCallback
+{
+public:
+    static constexpr int NUM_SPECTRUM_BANDS = 10;
+	static constexpr int DEFAULT_NUM_EQ_BANDS = 10;
+	static constexpr float DEFAULT_NORMALIZATION = 0.0f;
+	static constexpr float DEFAULT_VOLUME_LEVELING = 0.0f;
+	static constexpr float DEFAULT_BALANCE = 0.0f;
+	static constexpr float DEFAULT_FILTER_Q = 1.0f;
+	static constexpr float DEFAULT_MASTER_GAIN = 0.0f;
+	static constexpr float MIN_GAIN = -12.0f;
+	static constexpr float MAX_GAIN = 12.0f;
+	static constexpr char HK_CMD_ON_OFF[] = "cmd_on_off";
+	static constexpr char HK_CMD_OPEN_CLOSE[] = "cmd_open_close";
+	static constexpr char HK_CMD_NEXT_PRESET[] = "cmd_next_preset";
+	static constexpr char HK_CMD_PREVIOUS_PRESET[] = "cmd_previous_preset";
+	static constexpr char HK_CMD_NEXT_OUTPUT[] = "cmd_change_output";
+	
+	static FxController& getInstance()
+	{
+		static FxController* controller = new FxController();
+		return *controller;
+	}
+	~FxController();
+
+	FxController(const FxController&) = delete;
+	void operator=(FxController&) = delete;
+
+    void initConfig(const String& commandline);
+	void applyConfig(const String& commandline);
+	void init(FxMainWindow* main_window, FxSystemTrayView* system_tray_view, AudioPassthru* audio_passthru);
+	void initPresets();
+	void printStatus();
+	static File getStatusFile();
+
+	void showView();
+	void switchView();
+	ViewType getCurrentView();
+	void hideMainWindow();
+	void showMainWindow();
+    bool isMainWindowVisible();
+	void setMenuClicked(bool clicked);
+	FxWindow* getMainWindow();
+	Point<int> getSystemTrayWindowPosition(int width, int height);
+	bool exit();
+
+	void setPowerState(bool power_state);
+    bool setPreset(const String& preset_name, bool notify = true);
+	bool setPreset(int preset_index, bool notify=true);
+	void setOutput(const String output_device_id, bool notify=true);
+	void setOutput(int output, bool notify=true);
+    
+    bool isPlaybackDeviceAvailable();
+	void checkDeviceChanges();
+
+	void autoSaveModifiedPreset();
+	void savePreset(const String& preset_name=L"");
+	void renamePreset(const String& new_name);
+	void deletePreset();
+	void undoPreset();
+	void resetPresets();
+    void exportPresets(const Array< FxModel::Preset>& presets, std::function<void (bool)> onComplete);
+    bool importPresets(const Array<File>& preset_files, StringArray& imported_presets, StringArray& skipped_presets);
+
+	float getEffectValue(FxEffects::EffectType effect);
+	void setEffectValue(FxEffects::EffectType effect, float value);
+
+	int getNumEqBands();
+	void setNumEqBands(int num_bands);
+	float getVolumeLeveling();
+	void setVolumeLeveling(float gain_db);
+	void setBalance(float gain_db);
+	float getBalance();
+	void setMasterGain(float gain_db);
+	float getMasterGain();
+	void setFilterQ(float q_multiplier);
+	float getFilterQ();
+
+    bool isAudioProcessing();
+	float getEqBandFrequency(int band_num);
+    void setEqBandFrequency(int band_num, float freq);
+    void getEqBandFrequencyRange(int band_num, float* min_freq, float* max_freq);
+    bool getDefaultEqBandFrequency(int band_num, float* freq);
+	float getEqBandBoostCut(int band_num);
+	void setEqBandBoostCut(int band_num, float boost);
+    void getSpectrumBandValues(Array<float>& band_values);
+
+	void enableHotkeys(bool enable);
+	bool getHotkey(String cmdKey, int& mod, int& vk);
+	bool setHotkey(const String& command, int new_mod, int new_vk);
+	bool isValidHotkey(int mod, int new_vk);
+
+	juce::Array<DeviceConfig> getDeviceConfigs();
+    void saveDeviceConfigs(const juce::Array<DeviceConfig>& device_configs);
+	bool isOutputDeviceConnected(const String& output_device_name);
+	bool isOutputDevicePresent(const String& output_device_name);
+	SoundDevice getPreferredOutput();
+	int compareOutputDevicePriority(const String& output_device_name1, const String& output_device_name2, const juce::Array<DeviceConfig>& device_configs);
+	void refreshOutputList();
+	const String& getOutputName();
+    void setOutputName(const String& output_device_name);
+    bool isNewOutputPrioritized();
+    void setNewOutputPrioritized(bool prioritize_new_devices);
+
+	FxThemeMode getThemeMode();
+	void setThemeMode(FxThemeMode mode);
+
+	bool isAlwaysOnTop();
+	void setAlwaysOnTop(bool always_on_top);
+
+	bool isLaunchOnStartup();
+	void setLaunchOnStartup(bool launch_on_startup);
+
+    bool isHelpTooltipsHidden();
+    void setHelpTooltipsHidden(bool status);
+
+	bool isNotificationsHidden();
+	void setNotificationsHidden(bool status);
+
+    String getLanguage() const;
+    void setLanguage(String language_code);
+	int getMaxUserPresets() const;
+
+	bool getAutoUpdates();
+	void setAutoUpdates(bool enable);
+	void checkUpdates();
+
+	void saveWindowPosition(int x, int y);
+	void getWindowPosition(int& x, int& y);
+
+    void setRenderingEngine(juce::Component& component);
+
+	// Saved preference, applied on the next start.
+	bool isGpuRenderingEnabled();
+	void setGpuRenderingEnabled(bool enable);
+	// Engine this process is actually running with.
+	bool isGpuRenderingActive() const;
+	static bool canSupportGpuRendering();
+
+	// Starts a fresh instance after a short delay, so it runs once this process has exited
+	// and released the single instance lock. Used for crash recovery and user restarts.
+	static bool launchNewInstance();
+	// Saves state, launches a new instance and quits this one.
+	void restartApplication();
+
+	void logMessage(const String& message)
+	{
+		file_logger_->logMessage(message);
+	}
+
+	FxSound::Settings& getSettings() { return settings_; }
+
+private:
+	class MessageWindow
+	{
+	public:
+		MessageWindow(const WCHAR* const wnd_name, WNDPROC wnd_proc)
+		{
+			String class_name("FXSOUND_");
+			class_name << String::toHexString(Time::getHighResolutionTicks());
+
+			HMODULE h_module = (HMODULE)Process::getCurrentModuleInstanceHandle();
+
+			WNDCLASSEXW wc = { 0 };
+			wc.cbSize = sizeof(wc);
+			wc.lpfnWndProc = wnd_proc;
+			wc.hInstance = h_module;
+			wc.lpszClassName = class_name.toWideCharPointer();
+
+			atom_ = ::RegisterClassExW(&wc);
+			jassert(atom_ != 0);
+
+			hwnd_ = ::CreateWindowW(getClassNameFromAtom(), wnd_name,
+				0, 0, 0, 0, 0, 0, 0, h_module, 0);
+			jassert(hwnd_ != 0);
+		}
+
+		~MessageWindow()
+		{
+			DestroyWindow(hwnd_);
+			UnregisterClassW(getClassNameFromAtom(), 0);
+		}
+
+		inline HWND getHandle() const noexcept { return hwnd_; }
+
+	private:
+		ATOM atom_;
+		HWND hwnd_;
+
+		LPCWSTR getClassNameFromAtom() noexcept { return (LPCWSTR)(pointer_sized_uint)atom_; }
+	};
+
+	static constexpr UINT CMD_ON_OFF = 1001;
+	static constexpr UINT CMD_OPEN_CLOSE = 1002;
+	static constexpr UINT CMD_NEXT_PRESET = 1003;
+	static constexpr UINT CMD_PREVIOUS_PRESET = 1004;
+	static constexpr UINT CMD_NEXT_OUTPUT = 1005;
+
+	FxController();
+
+	static LRESULT CALLBACK eventCallback(HWND hwnd, const UINT message, const WPARAM w_param, const LPARAM l_param);
+	void timerCallback() override;
+	void onSoundDeviceChange(bool processing) override;
+	void onSystemSuspend();
+	void onSystemResume();
+	
+    void initOutputs(std::vector<SoundDevice>& sound_devices);
+	void updateOutputs(std::vector<SoundDevice>& sound_devices);
+	void clearOutputRestore();
+    void selectProcessingOutput(std::vector<SoundDevice>& sound_devices);
+	void syncPlaybackAvailability();
+    void syncOutputWithSystemDefault(std::vector<SoundDevice>& sound_devices);
+
+	void sortByDeviceConfigPriority(std::vector<SoundDevice>& devices);
+
+	void powerOn(bool on);
+
+	String getAutoSavePath() const;
+    String getAutoSavePresetPath(const String& preset_name) const;
+	void autoSavePreset(int preset_index);
+	void deleteAutoSavedPreset(const String& preset_name);
+
+	void registerHotkeys();
+	void unregisterHotkeys();
+
+    String FormatString(const String& format, const String& arg);
+
+	typedef HPOWERNOTIFY(WINAPI* RegisterSuspendResumeNotificationFunc)(HANDLE, DWORD);
+	typedef BOOL(WINAPI* UnregisterSuspendResumeNotificationFunc)(HPOWERNOTIFY);
+
+	MessageWindow message_window_;
+	bool hotkeys_registered_;
+	HPOWERNOTIFY powerNotify_;
+	UnregisterSuspendResumeNotificationFunc unregister_suspend_resume_notification_;
+
+	FxMainWindow* main_window_;
+	FxSystemTrayView* system_tray_view_;
+	AudioPassthru* audio_passthru_;
+	DfxDsp dfx_dsp_;
+	FxSound::Settings settings_;
+	uint32_t device_count_;
+	std::unique_ptr<FileLogger> file_logger_;
+	ViewType view_;
+    String language_;
+	bool dfx_enabled_;
+	bool authenticated_;
+	bool output_changed_;
+    bool playback_device_available_;
+	bool system_sleeping_;
+	String output_device_name_;
+
+	// HDMI outputs disappear when the PC goes to sleep. The device removal notification arrives
+	// before the system suspend notification, so a removal can only be recognized as sleep-related
+	// after the fact. After removal of the HDMI output in use, the failover is held for
+	// HDMI_FAILOVER_INTERVAL timer ticks. The count restarts on suspend (the timer does not tick while
+	// asleep) so HDMI also gets that time after wake. If HDMI is back in time it is reused, otherwise
+	// it is treated as a physical disconnect and the preferred output is selected.
+	static constexpr int HDMI_FAILOVER_INTERVAL = 30;	// 30 ticks * 100 ms = 3 s
+	String failover_output_name_;
+	int hdmi_failover_counter_;
+	bool hdmi_reconnect_pending_;	// HDMI output lost, waiting for it to reconnect
+	std::vector<SoundDevice> active_output_devices_;
+	std::vector<SoundDevice> output_devices_;
+	bool always_on_top_;
+    bool hide_help_tooltips_;
+	bool hide_notifications_;
+	bool auto_updates_;
+    bool gpu_render_;
+
+	unsigned long audio_process_time_;
+	int audio_process_on_counter_;
+	int audio_process_off_counter_;
+	bool audio_process_on_;
+	std::time_t audio_process_start_time_;
+
+	bool preset_dirty_;
+	int auto_save_counter_;
+
+	bool minimize_tip_;
+	bool survey_tip_;
+	int max_user_presets_;
+
+	DWORD session_id_;
+
+	CriticalSection lock_;
+	CriticalSection save_lock_;
+};
+
+
+===== fxsound\Source\GUI\FxController.cpp =====
+/*
+FxSound
+Copyright (C) 2025  FxSound LLC
+
+Contributors:
+	www.theremino.com (2025)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "FxController.h"
+#include "FxMainWindow.h"
+#include "FxSystemTrayView.h"
+#include "FxMessage.h"
+#include "FxLanguage.h"
+#include "../Utils/SysInfo/SysInfo.h"
+#include <iostream>
+#include <cstdio>
+
+class FxDeviceErrorMessage : public FxWindow
+{
+public:
+	FxDeviceErrorMessage()
+	{
+		setContent(&message_content_);
+		centreWithSize(getWidth(), getHeight());
+		addToDesktop(0);
+		setAlwaysOnTop(true);
+	}
+	~FxDeviceErrorMessage() = default;
+
+	void closeButtonPressed() override
+	{
+		exitModalState(0);
+		removeFromDesktop();
+	}
+
+private:
+	class MessageComponent : public Component
+	{
+	public:
+		MessageComponent()
+		{
+			auto& theme = dynamic_cast<FxTheme&>(LookAndFeel::getDefaultLookAndFeel());
+
+			error_message_.setFont(theme.getNormalFont());
+			contact_message_.setFont(theme.getNormalFont());
+
+			error_message_.setText(TRANS("Oops! There's an issue with your playback device settings.\r\nBefore we can get started, please go through the "), NotificationType::dontSendNotification);
+			error_message_.setJustificationType(Justification::topLeft);
+			addAndMakeVisible(error_message_);
+
+			error_link_.setButtonText(TRANS("troubleshooting steps here."));
+			error_link_.setURL(URL(L"https://www.fxsound.com/learning-center/installation-troubleshooting"));
+			error_link_.setJustificationType(Justification::topLeft);
+			addAndMakeVisible(error_link_);
+
+			contact_message_.setText(TRANS(" if you're still having problems."), NotificationType::dontSendNotification);
+			contact_message_.setJustificationType(Justification::topLeft);
+			addAndMakeVisible(contact_message_);
+
+			contact_link_.setButtonText(TRANS("Contact us"));
+			contact_link_.setURL(URL(L"https://www.fxsound.com/support"));
+			contact_link_.setJustificationType(Justification::topLeft);
+			addAndMakeVisible(contact_link_);
+
+			setSize(WIDTH, HEIGHT);
+		}
+		~MessageComponent() = default;
+
+	private:
+		static constexpr int WIDTH = 400;
+		static constexpr int HEIGHT = 142;
+		static constexpr int MESSAGE_HEIGHT = (24 + 2) * 2;
+		static constexpr int HYPERLINK_HEIGHT = 24;
+
+		void resized() override
+		{
+			auto bounds = getLocalBounds();
+			bounds.setTop(10);
+			bounds.reduce(20, 0);
+
+			RectanglePlacement placement(RectanglePlacement::xLeft
+				| RectanglePlacement::yTop
+				| RectanglePlacement::doNotResize);
+
+			auto component_area = juce::Rectangle<int>(0, 0, bounds.getWidth(), MESSAGE_HEIGHT);
+			error_message_.setBounds(placement.appliedTo(component_area, bounds));
+			auto x = error_message_.getX() + error_message_.getBorderSize().getLeft();
+
+			bounds.setTop(error_message_.getBottom() + 2);
+			component_area = juce::Rectangle<int>(0, 0, bounds.getWidth(), HYPERLINK_HEIGHT);
+			error_link_.setBounds(placement.appliedTo(component_area, bounds).withX(x));
+
+			bounds.setTop(error_link_.getBottom() + 20);
+			component_area = juce::Rectangle<int>(0, 0, contact_link_.getTextWidth(), HYPERLINK_HEIGHT);
+			contact_link_.setBounds(placement.appliedTo(component_area, bounds).withX(x));
+
+			bounds = juce::Rectangle<int>(contact_link_.getRight(), contact_link_.getY(), error_message_.getWidth() - contact_link_.getWidth(), MESSAGE_HEIGHT / 2);
+			contact_message_.setBounds(bounds);
+		}
+
+		Label error_message_;
+		Label contact_message_;
+		FxHyperlink error_link_;
+		FxHyperlink contact_link_;
+
+		JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MessageComponent)
+	};
+
+	MessageComponent message_content_;
+
+	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FxDeviceErrorMessage)
+};
+
+FxController::FxController() : message_window_(L"FxSoundHotkeys", (WNDPROC)eventCallback)
+{
+	dfx_enabled_ = true;
+	authenticated_ = true;
+	minimize_tip_ = true;
+
+	hotkeys_registered_ = false;
+	output_changed_ = false;
+	playback_device_available_ = true;
+	system_sleeping_ = false;
+	powerNotify_ = nullptr;
+	unregister_suspend_resume_notification_ = nullptr;
+
+	device_count_ = 0;
+	output_device_name_ = L"";
+	clearOutputRestore();
+
+	audio_process_time_ = 0;
+	audio_process_on_counter_ = 0;
+	audio_process_off_counter_ = 0;
+	audio_process_on_ = false;
+
+	audio_process_start_time_ = -1LL;
+
+	preset_dirty_ = false;
+	auto_save_counter_ = 0;
+
+	main_window_ = nullptr;
+	audio_passthru_ = nullptr;
+
+	file_logger_.reset(FileLogger::createDefaultAppLogger(L"FxSound", L"fxsound.log", L"FxSound logs"));
+	logMessage("v" + JUCEApplication::getInstance()->getApplicationVersion());
+	logMessage(SystemStats::getOperatingSystemName());
+
+	SYSTEM_INFO sys_info;
+	GetNativeSystemInfo(&sys_info);
+	if (sys_info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL)
+	{
+		logMessage(String("x86"));
+	}
+	else if (sys_info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64)
+	{
+		logMessage(String("x64"));
+	}
+	else if (sys_info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64)
+	{
+		logMessage(String("ARM64"));
+	}
+
+    gpu_render_ = settings_.getBool("gpu_render") && canSupportGpuRendering();
+
+	auto view = settings_.getInt("view");
+	if (view <= 0 || view > 2)
+	{
+		view_ = ViewType::Pro;
+	}
+	else
+	{
+		view_ = static_cast<ViewType>(view);
+	}
+	auto hotkeys_support = settings_.getBool("hotkeys") && SysInfo::canSupportHotkeys();
+	FxModel::getModel().setHotkeySupport(hotkeys_support);
+	if (hotkeys_support)
+	{
+		registerHotkeys();
+	}
+	FxModel::getModel().setMenuClicked(settings_.getBool("menu_clicked"));
+
+	always_on_top_ = settings_.getBool("always_on_top");
+	hide_help_tooltips_ = settings_.getBool("hide_help_tooltips");
+	hide_notifications_ = settings_.getBool("hide_notifications");
+	auto_updates_ = settings_.getBool("automatic_updates", true);
+	max_user_presets_ = settings_.getInt("max_user_presets");
+	if (max_user_presets_ < 10 || max_user_presets_ > 120)
+	{
+		settings_.setInt("max_user_presets", 120);
+		max_user_presets_ = 120;
+	}
+
+	SetWindowLongPtr(message_window_.getHandle(), GWLP_USERDATA, (LONG_PTR)this);
+
+	session_id_ = 0;
+	ProcessIdToSessionId(GetCurrentProcessId(), &session_id_);
+	WTSRegisterSessionNotification(message_window_.getHandle(), NOTIFY_FOR_THIS_SESSION);
+}
+
+FxController::~FxController()
+{
+	if (powerNotify_ != nullptr && unregister_suspend_resume_notification_ != nullptr)
+	{
+		unregister_suspend_resume_notification_(powerNotify_);
+		powerNotify_ = nullptr;
+	}
+	stopTimer();
+	WTSUnRegisterSessionNotification(message_window_.getHandle());
+	unregisterHotkeys();
+}
+
+
+void FxController::initConfig(const String& commandline)
+{
+	auto arg_list = ArgumentList(File::getSpecialLocation(File::SpecialLocationType::invokedExecutableFile).getFileName(), commandline);
+
+	auto power_state = arg_list.getValueForOption("--power");
+	auto preset = arg_list.getValueForOption("--preset").unquoted();
+	auto view = arg_list.getValueForOption("--view");
+	auto output_device = arg_list.getValueForOption("--output").unquoted();
+	auto language = arg_list.getValueForOption("--language");
+	auto numbands = arg_list.getValueForOption("--num_bands");
+	auto balance = arg_list.getValueForOption("--balance");
+	auto filterq = arg_list.getValueForOption("--filter_q");
+	auto mastergain = arg_list.getValueForOption("--master_gain");
+	auto volume_leveling = arg_list.getValueForOption("--volume_leveling");
+
+    // Forces GPU rendering for this session only; the saved preference is not changed.
+    if (arg_list.containsOption("--gpu") && canSupportGpuRendering())
+    {
+        gpu_render_ = true;
+    }
+
+	if (arg_list.containsOption("--run_minimized"))
+	{
+		settings_.setBool("run_minimized", true);
+	}
+
+	if (power_state.isNotEmpty())
+	{
+		if (power_state.getIntValue() == 0)
+			settings_.setBool("power", false);
+		else
+			settings_.setBool("power", true);
+	}
+
+	if (preset.isNotEmpty())
+	{
+		settings_.setString("preset", preset);
+	}
+
+	if (output_device.isNotEmpty())
+	{
+		setOutputName(output_device);
+	}
+
+	if (view.isNotEmpty())
+	{
+		auto value = view.getIntValue();
+		if (value == ViewType::Lite || value == ViewType::Pro)
+		{
+			settings_.setInt("view", value);
+			view_ = static_cast<ViewType>(value);
+		}
+	}
+
+	if (language.isEmpty())
+	{
+		language = settings_.getString("language");
+		if (language.isEmpty())
+		{
+			language = SystemStats::getDisplayLanguage();
+		}
+	}
+
+	setLanguage(language);
+
+	// ------------------------------------------------------------------------------------------
+	//  NumBands / Balance / FilterQ / MasterGain  / Volume Leveling - SET ON START
+	// ------------------------------------------------------------------------------------------
+	int nb = 10;
+	if (numbands == "")
+	{
+		nb = settings_.getInt("num_bands");
+	}
+	else
+	{
+		nb = numbands.getIntValue();
+	}
+	if (nb != 5 && nb != 10 && nb != 15 && nb != 20 && nb != 31) nb = DEFAULT_NUM_EQ_BANDS;
+	setNumEqBands(nb);
+
+	float vl = 0;
+	if (volume_leveling.isEmpty())
+	{
+		vl = static_cast<float>(settings_.getDouble("volume_leveling"));
+	}
+	else
+	{
+		vl = volume_leveling.getFloatValue();
+	}
+	if (vl < 0 || vl > 4) vl = DEFAULT_VOLUME_LEVELING;
+	setVolumeLeveling(vl);
+
+	float bl = 0;
+	if (balance == "")
+	{
+		bl = static_cast<float>(settings_.getDouble("balance"));
+	}
+	else
+	{
+		bl = balance.getFloatValue();
+	}
+	if (bl < -20 || bl > +20) bl = DEFAULT_BALANCE;
+	setBalance(bl);
+
+	float fq = 0;
+	if (filterq == "")
+	{
+		fq = static_cast<float>(settings_.getDouble("filter_q"));
+	}
+	else
+	{
+		fq = filterq.getFloatValue();
+	}
+	if (fq < 1 || fq > 3) fq = DEFAULT_FILTER_Q;
+	setFilterQ(fq);
+
+	float mg = 0;
+	if (mastergain == "")
+	{
+		mg = static_cast<float>(settings_.getDouble("master_gain"));
+	}
+	else
+	{
+		mg = mastergain.getFloatValue();
+	}
+	if (mg < -20 || mg > +20) mg = DEFAULT_MASTER_GAIN;
+	setMasterGain(mg);
+}
+
+void FxController::applyConfig(const String& commandline)
+{
+	auto arg_list = ArgumentList(File::getSpecialLocation(File::SpecialLocationType::invokedExecutableFile).getFileName(), commandline);
+
+	if (arg_list.containsOption("--status"))
+	{
+		printStatus();
+		return;
+	}
+
+	auto power_state = arg_list.getValueForOption("--power");
+	auto view = arg_list.getValueForOption("--view");
+	auto output_device = arg_list.getValueForOption("--output").unquoted();
+	auto language = arg_list.getValueForOption("--language");
+	auto numbands = arg_list.getValueForOption("--num_bands");
+	auto balance = arg_list.getValueForOption("--balance");
+	auto filterq = arg_list.getValueForOption("--filter_q");
+	auto mastergain = arg_list.getValueForOption("--master_gain");
+	auto volume_leveling = arg_list.getValueForOption("--volume_leveling");
+	auto band_freq = arg_list.getValueForOption("--set_band_freq").unquoted();
+	auto band_gain = arg_list.getValueForOption("--set_band_gain").unquoted();
+	auto effect = arg_list.getValueForOption("--set_effect").unquoted();
+
+	if (power_state.isNotEmpty() && !SysInfo::isRemoteSession())
+	{
+		if (power_state.getIntValue() == 0)
+			setPowerState(false);
+		else
+			setPowerState(true);
+	}
+
+	auto& model = FxModel::getModel();
+
+	auto sanitizePresetName = [&model](const String& name) -> String {
+		String preset_name = name.removeCharacters("<>:\"/\\|?*");
+
+		if (preset_name.length() > 64)
+		{
+			preset_name = preset_name.substring(0, 64);
+		}
+
+		if (preset_name.isNotEmpty() && model.isPresetNameValid(preset_name))
+		{
+			return preset_name;
+		}
+
+		return "";
+    };
+
+	if (model.getPowerState())
+	{
+		if (arg_list.containsOption("--preset"))
+		{
+			if (auto preset_name = arg_list.getValueForOption("--preset").unquoted(); preset_name.isNotEmpty())
+			{
+				setPreset(preset_name);
+			}
+		}
+		else if (arg_list.containsOption("--save_preset"))
+		{
+			auto arg_val = arg_list.getValueForOption("--save_preset").unquoted();
+			if (auto preset_name = sanitizePresetName(arg_val); preset_name.isNotEmpty())
+			{
+				if (model.isPresetModified() && model.getUserPresetCount() < getMaxUserPresets())
+				{
+					savePreset(preset_name);
+				}
+			}
+		}
+		else if (arg_list.containsOption("--overwrite_preset"))
+		{
+			auto preset = model.getPreset(model.getSelectedPreset());
+			if (model.isPresetModified() && preset.type == FxModel::PresetType::UserPreset)
+			{
+				savePreset();
+			}
+		}
+		else if (arg_list.containsOption("--undo_preset"))
+		{
+			if (model.isPresetModified())
+			{
+                undoPreset();
+			}
+        }
+		else if (arg_list.containsOption("--rename_preset"))
+		{
+			auto arg_val = arg_list.getValueForOption("--rename_preset").unquoted();
+
+			if (auto preset_name = sanitizePresetName(arg_val); preset_name.isNotEmpty())
+			{
+				auto preset = model.getPreset(model.getSelectedPreset());
+				if (!model.isPresetModified() && preset.type == FxModel::PresetType::UserPreset)
+				{
+					renamePreset(preset_name);
+				}
+			}
+		}
+		else if (arg_list.containsOption("--delete_preset"))
+		{
+			auto preset = model.getPreset(model.getSelectedPreset());
+			if (preset.type == FxModel::PresetType::UserPreset)
+			{
+				deletePreset();
+			}
+		}
+	}
+
+	if (output_device.isNotEmpty())
+	{
+		setOutputName(output_device);
+		std::vector<SoundDevice> sound_devices = audio_passthru_->getSoundDevices();
+		for (auto& sound_device : sound_devices)
+		{
+			if (output_device == sound_device.deviceFriendlyName.c_str())
+			{
+				setOutput(sound_device.pwszID.c_str());
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------------------------------
+	//  NumBands / Balance / FilterQ / MasterGain / Volume Leveling
+	// ------------------------------------------------------------------------------------------
+	int nb = DEFAULT_NUM_EQ_BANDS;
+	if (numbands.isNotEmpty())
+	{
+		nb = numbands.getIntValue();
+		if (nb != 5 && nb != 10 && nb != 15 && nb != 20 && nb != 31) nb = DEFAULT_NUM_EQ_BANDS;
+		setNumEqBands(nb);
+	}
+
+	float vl = 0;
+	if (volume_leveling.isNotEmpty())
+	{
+		vl = volume_leveling.getFloatValue();
+		if (vl < 0 || vl > 4) vl = DEFAULT_VOLUME_LEVELING;
+		setVolumeLeveling(vl);
+	}
+
+	float bl = 0;
+	if (balance.isNotEmpty())
+	{
+		bl = balance.getFloatValue();
+		if (bl < -20 || bl > +20) bl = DEFAULT_BALANCE;
+		setBalance(bl);
+	}
+
+	float fq = 0;
+	if (filterq.isNotEmpty())
+	{
+		fq = filterq.getFloatValue();
+		if (fq < 1 || fq > 3) fq = DEFAULT_FILTER_Q;
+		setFilterQ(fq);
+	}
+
+	float mg = 0;
+	if (mastergain.isNotEmpty())
+	{
+		mg = mastergain.getFloatValue();
+		if (mg < -20 || mg > +20) mg = DEFAULT_MASTER_GAIN;
+		setMasterGain(mg);
+	}
+
+	if (view.isNotEmpty())
+	{
+		auto value = view.getIntValue();
+		if (value == ViewType::Lite || value == ViewType::Pro)
+		{
+			settings_.setInt("view", value);
+			view_ = static_cast<ViewType>(value);
+		}
+		showView();
+	}
+
+	if (language.isNotEmpty())
+	{
+		setLanguage(language);
+	}
+
+	if (arg_list.containsOption("--run_minimized"))
+	{
+		settings_.setBool("run_minimized", true);
+		hideMainWindow();
+	}
+	else
+	{
+		showMainWindow();
+	}
+
+	// ------------------------------------------------------------------------------------------
+	//  Band frequency / gain / effect values - "<index>:<value>[,<index>:<value>...]"
+	// ------------------------------------------------------------------------------------------
+	if (band_freq.isNotEmpty())
+	{
+        auto band_frequency_pairs = StringArray::fromTokens(band_freq, ",", "\"");
+		if (band_frequency_pairs.size() <= getNumEqBands())
+		{
+			for (auto& pair : band_frequency_pairs)
+			{
+				auto band = pair.upToFirstOccurrenceOf(":", false, false).trim().getIntValue();
+				auto freq = pair.fromFirstOccurrenceOf(":", false, false).trim().getFloatValue();
+				setEqBandFrequency(band, freq);
+			}
+        }
+
+		if (view_ == ViewType::Pro)
+		{
+			main_window_->update();
+		}
+	}
+
+	if (band_gain.isNotEmpty())
+	{
+		auto band_gain_pairs = StringArray::fromTokens(band_gain, ",", "\"");
+		if (band_gain_pairs.size() <= getNumEqBands())
+		{
+			for (auto& pair : band_gain_pairs)
+			{
+				auto band = pair.upToFirstOccurrenceOf(":", false, false).trim().getIntValue();
+				auto gain = pair.fromFirstOccurrenceOf(":", false, false).trim().getFloatValue();
+				setEqBandBoostCut(band, gain);
+			}
+		}
+
+		if (view_ == ViewType::Pro)
+		{
+			main_window_->update();
+		}
+	}
+
+	if (effect.isNotEmpty())
+	{
+        auto effect_pairs = StringArray::fromTokens(effect, ",", "\"");
+		if (effect_pairs.size() <= 5)
+		{
+			for (auto& pair : StringArray::fromTokens(effect, ",", "\""))
+			{
+				auto name = pair.upToFirstOccurrenceOf(":", false, false).trim().toLowerCase();
+				auto value = pair.fromFirstOccurrenceOf(":", false, false).trim().getFloatValue();
+
+				if (name == "fidelity" || name == "clarity")
+					setEffectValue(FxEffects::Fidelity, value);
+				else if (name == "ambience")
+					setEffectValue(FxEffects::Ambience, value);
+				else if (name == "surround")
+					setEffectValue(FxEffects::Surround, value);
+				else if (name == "dynamicboost" || name == "dynamic_boost")
+					setEffectValue(FxEffects::DynamicBoost, value);
+				else if (name == "bass" || name == "bassboost" || name == "bass_boost")
+					setEffectValue(FxEffects::Bass, value);
+			}
+
+			if (view_ == ViewType::Pro)
+			{
+				main_window_->update();
+			}
+		}
+	}
+}
+
+File FxController::getStatusFile()
+{
+	return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("FxSound").getChildFile("status.json");
+}
+
+void FxController::printStatus()
+{
+	auto& model = FxModel::getModel();
+
+	auto* settings = new DynamicObject();
+	settings->setProperty("version", ProjectInfo::versionString);
+	settings->setProperty("power", model.getPowerState());
+
+	Array<var> built_in_presets, user_presets;
+	for (int i = 0; i < model.getPresetCount(); i++)
+	{
+		auto preset = model.getPreset(i);
+
+		auto* preset_obj = new DynamicObject();
+		preset_obj->setProperty("name", preset.name);
+		preset_obj->setProperty("modified", preset.modified);
+
+		if (preset.type == FxModel::PresetType::UserPreset)
+			user_presets.add(var(preset_obj));
+		else
+			built_in_presets.add(var(preset_obj));
+	}
+
+	auto* presets_obj = new DynamicObject();
+	presets_obj->setProperty("built_in", built_in_presets);
+	presets_obj->setProperty("user_defined", user_presets);
+	settings->setProperty("presets", var(presets_obj));
+	settings->setProperty("selected_preset", model.getPreset(model.getSelectedPreset()).name);
+
+	Array<var> output_devices;
+	for (auto& device : audio_passthru_->getSoundDevices())
+	{
+		if (device.isRealDevice)
+			output_devices.add(String(device.deviceFriendlyName.c_str()));
+	}
+	settings->setProperty("output_devices", output_devices);
+	settings->setProperty("selected_output", getOutputName());
+
+	Array<var> bands;
+	for (int i = 0; i < getNumEqBands(); i++)
+	{
+		auto* band_obj = new DynamicObject();
+		band_obj->setProperty("index", i);
+		band_obj->setProperty("frequency", getEqBandFrequency(i));
+		band_obj->setProperty("gain", getEqBandBoostCut(i));
+		bands.add(var(band_obj));
+	}
+
+	auto* eq_obj = new DynamicObject();
+	eq_obj->setProperty("num_bands", getNumEqBands());
+	eq_obj->setProperty("master_gain", getMasterGain());
+	eq_obj->setProperty("volume_leveling", getVolumeLeveling());
+	eq_obj->setProperty("filter_q", getFilterQ());
+	eq_obj->setProperty("balance", getBalance());
+	eq_obj->setProperty("bands", bands);
+	settings->setProperty("equalizer", var(eq_obj));
+
+	auto* effects_obj = new DynamicObject();
+	effects_obj->setProperty("clarity", getEffectValue(FxEffects::Fidelity) * 10.0f);
+	effects_obj->setProperty("ambience", getEffectValue(FxEffects::Ambience) * 10.0f);
+	effects_obj->setProperty("surround", getEffectValue(FxEffects::Surround) * 10.0f);
+	effects_obj->setProperty("dynamicboost", getEffectValue(FxEffects::DynamicBoost) * 10.0f);
+	effects_obj->setProperty("bass", getEffectValue(FxEffects::Bass) * 10.0f);
+	settings->setProperty("effects", var(effects_obj));
+
+	auto json_text = JSON::toString(var(settings));
+
+	auto status_file = getStatusFile();
+	status_file.getParentDirectory().createDirectory();
+	status_file.replaceWithText(json_text);
+
+	// Best-effort console output for interactive use. Attaches to this
+	// (already-running) instance's own parent console - i.e. whichever
+	// console FxSound.exe was originally launched from - not the console of
+	// the process that just forwarded this command.
+	if (AttachConsole(ATTACH_PARENT_PROCESS))
+	{
+		FILE* fp = nullptr;
+		freopen_s(&fp, "CONOUT$", "w", stdout);
+
+		std::cout << json_text << std::endl;
+		std::cout.flush();
+
+		FreeConsole();
+	}
+}
+
+void FxController::init(FxMainWindow* main_window, FxSystemTrayView* system_tray_view, AudioPassthru* audio_passthru)
+{
+	if (!isTimerRunning())
+	{
+		main_window_ = main_window;
+		audio_passthru_ = audio_passthru;
+		system_tray_view_ = system_tray_view;
+
+		if (audio_passthru_->init() != 0)
+		{
+			String message(TRANS("Error in system audio configuration. Unable to run FxSound"));
+			AlertWindow::showMessageBoxAsync(AlertWindow::AlertIconType::WarningIcon, JUCEApplication::getInstance()->getApplicationName(), message, TRANS("OK"), nullptr,
+				ModalCallbackFunction::create([] (int)
+				{
+					JUCEApplication::getInstance()->systemRequestedQuit();
+				}));
+
+			return;
+		}
+
+		auto app_version = JUCEApplication::getInstance()->getApplicationVersion();
+		auto prev_version = settings_.getString("version");
+		if (prev_version != app_version)
+		{
+			RegDeleteTree(HKEY_CURRENT_USER, L"Software\\DFX");
+
+			FxModel::getModel().pushMessage(" ", { TRANS("Click here to see what's new on this version!"), "https://www.fxsound.com/changelog" });
+
+			settings_.setString("version", app_version);
+			settings_.setBool("run_minimized", false);
+		}
+
+		audio_passthru_->setDspProcessingModule(&dfx_dsp_);
+		output_devices_ = audio_passthru_->getSoundDevices(false);
+		initOutputs(output_devices_);
+
+		if (!dfx_enabled_ && !SysInfo::isRemoteSession())
+		{
+			main_window_->removeFromDesktop();
+			auto* error_message = new FxDeviceErrorMessage();
+			error_message->enterModalState(true, ModalCallbackFunction::create([](int)
+			{
+				JUCEApplication::getInstance()->systemRequestedQuit();
+			}), true);
+			return;
+		}
+
+		audio_passthru_->registerCallback(this);
+
+		auto path = File(File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userApplicationDataDirectory).getFullPathName()) + L"FxSound\\Presets");
+		if (!path.exists())
+		{
+			path.createDirectory();
+		}
+
+		setPowerState(settings_.getBool("power"));
+
+		initPresets();
+
+		auto preset_name = settings_.getString("preset");
+		setPreset(preset_name);
+
+		showView();
+
+		auto theme_mode = settings_.getInt("theme_mode", 0);
+		if (theme_mode < 0 || theme_mode >= static_cast<int>(FxThemeMode::NumModes))
+		{
+			theme_mode = 0;
+		}
+		if (FxTheme::getThemeMode() != static_cast<FxThemeMode>(theme_mode))
+		{
+			FxTheme::setThemeMode(static_cast<FxThemeMode>(theme_mode));
+			main_window_->sendLookAndFeelChange();
+
+			auto* theme = dynamic_cast<FxTheme*>(&LookAndFeel::getDefaultLookAndFeel());
+			if (theme != nullptr)
+			{
+				theme->loadFont(language_);
+			}
+		}
+
+		survey_tip_ = !settings_.getBool("survey_displayed");
+
+		if (!settings_.getBool("run_minimized"))
+		{
+			showMainWindow();
+		}
+		else
+		{
+			hideMainWindow();
+		}
+
+		auto power = FxModel::getModel().getPowerState();
+		main_window_->setIcon(power, false);
+		system_tray_view_->setStatus(power, false);
+
+		HMODULE user32_module = GetModuleHandleW(L"user32.dll");
+		if (user32_module != nullptr)
+		{
+			auto register_suspend_resume_notification = reinterpret_cast<RegisterSuspendResumeNotificationFunc>(
+				GetProcAddress(user32_module, "RegisterSuspendResumeNotification"));
+			unregister_suspend_resume_notification_ = reinterpret_cast<UnregisterSuspendResumeNotificationFunc>(
+				GetProcAddress(user32_module, "UnregisterSuspendResumeNotification"));
+
+			if (register_suspend_resume_notification != nullptr && unregister_suspend_resume_notification_ != nullptr)
+			{
+				powerNotify_ = register_suspend_resume_notification(message_window_.getHandle(), DEVICE_NOTIFY_WINDOW_HANDLE);
+			}
+		}
+	}
+}
+
+String FxController::getAutoSavePath() const
+{
+	auto data_dir = File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userApplicationDataDirectory).getFullPathName());
+	return data_dir + L"FxSound\\AutoSave";
+}
+
+String FxController::getAutoSavePresetPath(const String& preset_name) const
+{
+	return getAutoSavePath() + L"\\" + preset_name + ".fac";
+}
+
+void FxController::autoSavePreset(int preset_index)
+{
+	ScopedLock lock(save_lock_);
+
+	auto preset = FxModel::getModel().getPreset(preset_index);
+	if (preset.name.isEmpty())
+		return;
+
+	auto auto_save_dir = getAutoSavePath();
+	File(auto_save_dir).createDirectory();
+
+	dfx_dsp_.savePreset(preset.name.toWideCharPointer(), auto_save_dir.toWideCharPointer());
+
+	preset_dirty_ = false;
+	auto_save_counter_ = 0;
+}
+
+void FxController::deleteAutoSavedPreset(const String& preset_name)
+{
+	File auto_save_file(getAutoSavePresetPath(preset_name));
+	if (auto_save_file.existsAsFile())
+		auto_save_file.deleteFile();
+
+	preset_dirty_ = false;
+	auto_save_counter_ = 0;
+}
+
+void FxController::initPresets()
+{
+	Array<FxModel::Preset> presets;
+	auto working_dir = File::getCurrentWorkingDirectory();
+	FileSearchPath preset_search_path(File::addTrailingSeparator(working_dir.getFullPathName()) + L"Factsoft");
+	auto app_preset_paths = preset_search_path.findChildFiles(File::findFiles, false, "*.fac");
+	for (auto path : app_preset_paths)
+	{
+		auto preset_info = dfx_dsp_.getPresetInfo(path.getFullPathName().toWideCharPointer());
+		if (!preset_info.name.empty())
+		{
+			presets.add({ preset_info.name.c_str(), path.getFullPathName(), FxModel::PresetType::AppPreset });
+		}
+	}
+
+	auto data_dir = File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userApplicationDataDirectory).getFullPathName());
+	FileSearchPath user_preset_search_path(data_dir + L"FxSound\\Presets");
+	auto user_preset_paths = user_preset_search_path.findChildFiles(File::findFiles, false, "*.fac");
+	for (auto path : user_preset_paths)
+	{
+		auto preset_info = dfx_dsp_.getPresetInfo(path.getFullPathName().toWideCharPointer());
+		if (!preset_info.name.empty())
+		{
+			presets.add({ preset_info.name.c_str(), path.getFullPathName(), FxModel::PresetType::UserPreset });
+		}
+	}
+
+	// Mark presets that have an auto-saved version as modified
+	for (auto& preset : presets)
+	{
+		if (File(getAutoSavePresetPath(preset.name)).existsAsFile())
+			preset.modified = true;
+	}
+
+	FxModel::getModel().initPresets(presets);
+}
+
+void FxController::showView()
+{
+	if (view_ == ViewType::Pro)
+	{
+		main_window_->showProView();
+	}
+	else
+	{
+		main_window_->showLiteView();
+	}
+}
+
+void FxController::switchView()
+{
+	if (view_ == ViewType::Pro)
+	{
+		view_ = ViewType::Lite;
+		main_window_->showLiteView();
+		settings_.setInt("view", static_cast<int>(view_));
+	}
+	else
+	{
+		view_ = ViewType::Pro;
+		main_window_->showProView();
+		settings_.setInt("view", static_cast<int>(view_));
+	}
+}
+
+ViewType FxController::getCurrentView()
+{
+	return view_;
+}
+
+void FxController::hideMainWindow()
+{
+	if (main_window_->isOnDesktop())
+	{
+		main_window_->removeFromDesktop();
+		main_window_->setVisible(false);
+		settings_.setBool("run_minimized", true);
+	}
+
+	if (minimize_tip_)
+	{
+		minimize_tip_ = false;
+		Timer::callAfterDelay(2000, []() {
+			FxModel::getModel().pushMessage(TRANS("FxSound in system tray\r\nClick FxSound icon to reopen"));
+			});
+	}
+}
+
+void FxController::showMainWindow()
+{
+	if (main_window_ != nullptr)
+	{
+		settings_.setBool("run_minimized", false);
+		main_window_->show();
+
+		auto power = FxModel::getModel().getPowerState();
+		main_window_->setIcon(power, audio_process_on_);
+
+		if (survey_tip_)
+		{
+			int survey_timer = settings_.getInt("survey_timer");
+			if (survey_timer == 0)
+			{
+				survey_timer = static_cast<int>(std::time(nullptr) + (7 * (24 * 60 * 60)));
+				settings_.setInt("survey_timer", survey_timer);
+			}
+			else
+			{
+				uint64_t current_time = std::time(nullptr);
+				if ((int)current_time > survey_timer)
+				{
+					survey_tip_ = false;
+					settings_.setBool("survey_displayed", true);
+					String message = TRANS("Thanks for using FxSound! Would you be\r\ninterested in helping us by taking a quick 4 minute\r\nsurvey so we can make FxSound better?");
+					if (authenticated_)
+					{
+						FxModel::getModel().pushMessage(message, { TRANS("Take the survey."), "https://forms.gle/ATx1ayXDWRaMdiR59" });
+					}
+				}
+			}
+		}
+	}
+}
+
+bool FxController::isMainWindowVisible()
+{
+	if (main_window_ != nullptr)
+	{
+		return main_window_->isOnDesktop() && main_window_->isVisible();
+	}
+
+	return false;
+}
+
+void FxController::setMenuClicked(bool clicked)
+{
+	settings_.setBool("menu_clicked", clicked);
+	FxModel::getModel().setMenuClicked(clicked);
+}
+
+FxWindow* FxController::getMainWindow()
+{
+	return main_window_;
+}
+
+Point<int> FxController::getSystemTrayWindowPosition(int width, int height)
+{
+	return system_tray_view_->getSystemTrayWindowPosition(width, height);
+}
+
+void FxController::autoSaveModifiedPreset()
+{
+	auto& model = FxModel::getModel();
+	if (model.isPresetModified())
+		autoSavePreset(model.getSelectedPreset());
+}
+
+bool FxController::exit()
+{
+	autoSaveModifiedPreset();
+
+	JUCEApplication::getInstance()->systemRequestedQuit();
+
+	return true;
+}
+
+void FxController::setPowerState(bool power_state)
+{
+	if (!dfx_enabled_ || SysInfo::isRemoteSession())
+	{
+		main_window_->enablePowerButton(false);
+
+		FxModel::getModel().setPowerState(false);
+		powerOn(false);
+
+		system_tray_view_->setStatus(false, false);
+		main_window_->setIcon(false, false);
+		
+		return;
+    }
+	
+	main_window_->enablePowerButton(true);
+
+	FxModel::getModel().setPowerState(power_state);	
+	powerOn(power_state);
+	settings_.setBool("power", power_state);
+
+	system_tray_view_->setStatus(power_state, audio_process_on_);
+	main_window_->setIcon(power_state, audio_process_on_);
+}
+
+bool FxController::setPreset(const String& preset_name, bool notify)
+{
+	auto& model = FxModel::getModel();
+
+	auto preset_count = model.getPresetCount();
+	for (auto i = 0; i < preset_count; i++)
+	{
+		if (model.getPreset(i).name == preset_name)
+		{
+			return setPreset(i, notify);
+		}
+	}
+
+	return false;
+}
+
+bool FxController::setPreset(int selected_index, bool notify)
+{
+	auto& model = FxModel::getModel();
+
+	if (selected_index < 0 || selected_index >= model.getPresetCount())
+	{
+		return false;
+	}
+
+	auto preset = model.getPreset(selected_index);
+
+	auto current_preset = model.getSelectedPreset();
+	// Auto-save the current preset if it was modified before switching away
+	if (selected_index != current_preset)
+	{
+		if (model.isPresetModified(current_preset))
+			autoSavePreset(current_preset);
+	}
+
+	if (preset.path.isNotEmpty())
+	{
+		// If this preset has an auto-saved version, load it instead of the original
+		auto auto_save_path = getAutoSavePresetPath(preset.name);
+		if (File(auto_save_path).existsAsFile())
+		{
+			dfx_dsp_.loadPreset(auto_save_path.toWideCharPointer());
+			model.setPresetModified(selected_index, true);
+		}
+		else
+		{
+			dfx_dsp_.loadPreset(preset.path.toWideCharPointer());
+			model.setPresetModified(selected_index, false);
+		}
+
+		settings_.setString("preset", preset.name);
+		model.selectPreset(selected_index, true);
+
+		for (auto e = 0; e < FxEffects::EffectType::NumEffects; e++)
+		{
+			auto value = dfx_dsp_.getEffectValue(static_cast<DfxDsp::Effect>(e));
+			dfx_dsp_.setEffectValue(static_cast<DfxDsp::Effect>(e), value * 10);
+		}
+
+		auto num_bands = getNumEqBands();
+		for (auto b = 0; b < num_bands; b++)
+		{
+			dfx_dsp_.setEqBandFrequency(b, dfx_dsp_.getEqBandFrequency(b));
+			dfx_dsp_.setEqBandBoostCut(b, dfx_dsp_.getEqBandBoostCut(b));
+		}
+	}
+
+	if (notify && FxModel::getModel().getPowerState())
+	{
+		model.pushMessage(TRANS("Preset: ") + model.getPreset(selected_index).name);
+	}
+
+	return true;
+}
+
+void FxController::setOutput(const String output_device_id, bool notify)
+{
+	std::vector<SoundDevice> sound_devices = audio_passthru_->getSoundDevices();
+
+	bool output_found = false;
+
+	for (auto sound_device : sound_devices)
+	{
+		if (sound_device.isRealDevice)
+		{
+			if (output_device_id == sound_device.pwszID.c_str())
+			{
+				output_found = true;
+				String message = TRANS("Output: ") + sound_device.deviceFriendlyName.c_str();
+
+				if (getOutputName() != sound_device.deviceFriendlyName.c_str())
+				{
+					// Auto-select preset for the output device
+					auto device_config = DeviceConfig::getDeviceConfig(settings_, sound_device.deviceFriendlyName.c_str());
+					if (device_config.preset.isNotEmpty())
+					{
+						setPreset(device_config.preset, false);
+
+						if (FxModel::getModel().getPowerState())
+						{
+							message += "\n" + TRANS("Preset: ") + device_config.preset;
+						}
+					}
+				}
+				FxModel::getModel().setSelectedOutput(sound_device, notify);
+				setOutputName(sound_device.deviceFriendlyName.c_str());
+
+				if (!isTimerRunning())
+				{
+					// FxSound is off and the selected output device is the default playback device
+					if (sound_device.isDefaultDevice)
+					{
+						break;
+					}
+				}
+				else
+				{
+					if (sound_device.isTargetedRealPlaybackDevice)
+					{
+						break;
+					}
+				}
+
+				audio_passthru_->setAsPlaybackDevice(sound_device);
+				output_changed_ = true;
+
+				FxModel::getModel().pushMessage(message);
+
+				break;
+			}
+		}
+	}
+
+	if (!output_found)
+	{
+		audio_passthru_->mute(true);
+		powerOn(false);
+
+		FxModel::getModel().pushMessage(TRANS("Output Disconnected"));
+	}
+	else
+	{
+		if (FxModel::getModel().getPowerState())
+		{
+			powerOn(true);
+			audio_passthru_->mute(false);
+		}
+	}
+
+	system_tray_view_->setStatus(FxModel::getModel().getPowerState(), isAudioProcessing());
+}
+
+void FxController::setOutput(int output, bool notify)
+{
+	auto output_devices = FxModel::getModel().getOutputDevices();
+
+	if (output < output_devices.size())
+	{
+		// Explicit user selection overrides any pending restore after sleep.
+		{
+			ScopedLock auto_lock(lock_);
+			clearOutputRestore();
+			system_sleeping_ = false;
+		}
+		setOutput(output_devices[output].pwszID.c_str(), notify);
+	}
+}
+
+bool FxController::isPlaybackDeviceAvailable()
+{
+	return playback_device_available_;
+}
+
+void FxController::checkDeviceChanges()
+{
+	audio_passthru_->checkDeviceChanges();
+}
+
+void FxController::savePreset(const String& preset_name)
+{
+	ScopedLock lock(save_lock_);
+
+	auto& model = FxModel::getModel();
+
+	auto preset_index = model.getSelectedPreset();
+	auto preset = model.getPreset(preset_index);
+
+	if (preset_name.isEmpty())
+	{
+		auto path = File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userApplicationDataDirectory).getFullPathName()) + L"FxSound\\Presets";
+		dfx_dsp_.savePreset(preset.name.toWideCharPointer(), path.toWideCharPointer());
+
+		deleteAutoSavedPreset(preset.name);
+		model.setPresetModified(preset_index, false);
+
+		model.pushMessage(FormatString(TRANS(L"Changes to preset %s are saved."), preset.name));
+	}
+	else
+	{
+		auto path = File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userApplicationDataDirectory).getFullPathName()) + L"FxSound\\Presets";
+		dfx_dsp_.savePreset(preset_name.toWideCharPointer(), path.toWideCharPointer());
+
+		deleteAutoSavedPreset(preset.name);
+
+		initPresets();
+
+		setPreset(preset_name);
+
+		model.pushMessage(FormatString(TRANS("New preset %s is saved."), preset_name));
+
+		if (model.getUserPresetCount() == FxController::getInstance().getMaxUserPresets())
+		{
+			Thread::sleep(2000);
+			model.pushMessage(TRANS("Reached the limit on new presets."));
+		}
+	}
+}
+
+void FxController::renamePreset(const String& new_name)
+{
+	ScopedLock lock(save_lock_);
+
+	auto& model = FxModel::getModel();
+
+	auto preset_index = model.getSelectedPreset();
+	auto preset = model.getPreset(preset_index);
+
+	if (preset.name == new_name) return;
+	if (preset.type == FxModel::PresetType::UserPreset)
+	{
+		auto path = File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userApplicationDataDirectory).getFullPathName()) + L"FxSound\\Presets";
+		dfx_dsp_.savePreset(new_name.toWideCharPointer(), path.toWideCharPointer());
+
+		wchar_t old_path[MAX_PATH] = {};
+		wcscpy_s(old_path, preset.path.toWideCharPointer());
+		if (preset.path.length() + 1 < MAX_PATH)
+		{
+			old_path[preset.path.length() + 1] = L'\0';
+		}
+		SHFILEOPSTRUCT file_op = { NULL, FO_DELETE, old_path, L"",
+								   FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT, FALSE, 0, L"" };
+		SHFileOperation(&file_op);
+
+		initPresets();
+
+		setPreset(new_name);
+
+		deleteAutoSavedPreset(preset.name);
+		model.setPresetModified(FxModel::getModel().getSelectedPreset(), false);
+	}
+}
+
+void FxController::deletePreset()
+{
+	auto& model = FxModel::getModel();
+
+	auto preset_index = model.getSelectedPreset();
+	auto preset = model.getPreset(preset_index);
+
+	if (preset.type == FxModel::PresetType::UserPreset)
+	{
+		deleteAutoSavedPreset(preset.name);
+
+		wchar_t path[MAX_PATH] = {};
+
+		wcscpy_s(path, preset.path.toWideCharPointer());
+		if (preset.path.length() + 1 < MAX_PATH)
+		{
+			path[preset.path.length() + 1] = L'\0';
+		}
+
+		SHFILEOPSTRUCT file_op = { NULL, FO_DELETE, path, L"",
+								   FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT, FALSE, 0, L"" };
+		SHFileOperation(&file_op);
+
+		initPresets();
+
+		auto device_config = DeviceConfig::getDeviceConfig(settings_, getOutputName());
+		if (device_config.preset.isNotEmpty())
+		{
+			setPreset(device_config.preset, false);
+		}
+		else
+		{
+			setPreset(0);
+		}
+
+		FxModel::getModel().pushMessage(FormatString(TRANS("Preset %s is deleted."), preset.name));
+	}
+}
+
+void FxController::undoPreset()
+{
+	auto& model = FxModel::getModel();
+
+	auto preset_index = model.getSelectedPreset();
+	if (!model.isPresetModified(preset_index))
+		return;
+
+	model.setPresetModified(preset_index, false);
+
+	// Delete auto-save and clear modified flag before calling setPreset so it loads from original path
+	auto preset = model.getPreset(preset_index);
+	deleteAutoSavedPreset(preset.name);
+
+	setPreset(preset_index);
+}
+
+void FxController::resetPresets()
+{
+	auto& model = FxModel::getModel();
+
+	setNumEqBands(DEFAULT_NUM_EQ_BANDS);
+	setVolumeLeveling(DEFAULT_VOLUME_LEVELING);
+	setBalance(DEFAULT_BALANCE);
+	setFilterQ(DEFAULT_FILTER_Q);
+	setMasterGain(DEFAULT_MASTER_GAIN);
+
+	auto count = model.getPresetCount();
+	for (auto i = 0; i < count; i++)
+	{
+		auto preset = model.getPreset(i);
+		if (preset.modified)
+		{
+			deleteAutoSavedPreset(preset.name);
+		}
+
+		if (preset.type == FxModel::PresetType::UserPreset)
+		{
+			wchar_t path[MAX_PATH] = {};
+
+			wcscpy_s(path, preset.path.toWideCharPointer());
+			if (preset.path.length() + 1 < MAX_PATH)
+			{
+				path[preset.path.length() + 1] = L'\0';
+			}
+
+			SHFILEOPSTRUCT file_op = { NULL, FO_DELETE, path, L"",
+									   FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT, FALSE, 0, L"" };
+			SHFileOperation(&file_op);
+		}
+	}
+
+	initPresets();
+
+	auto device_config = DeviceConfig::getDeviceConfig(settings_, getOutputName());
+	if (device_config.preset.isNotEmpty())
+	{
+		setPreset(device_config.preset, false);
+	}
+	else
+	{
+		setPreset(0);
+	}
+
+	FxModel::getModel().pushMessage(TRANS("Presets are restored to factory defaults"));
+}
+
+void FxController::exportPresets(const Array< FxModel::Preset>& presets, std::function<void (bool)> onComplete)
+{
+	auto path_name = File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userDocumentsDirectory).getFullPathName()) + L"FxSound\\Presets\\Export\\";
+
+	File path(path_name);
+	if (!path.exists())
+	{
+		path.createDirectory();
+	}
+
+	auto export_path = path.getFullPathName();
+
+	// Walk the presets one at a time instead of a blocking for-loop: FxConfirmationMessage::showMessage()
+	// is asynchronous now, so each preset only moves on to the next once the user has answered (or once
+	// it is exported outright, when no overwrite confirmation is needed).
+	auto presets_to_process = std::make_shared<Array<FxModel::Preset>>(presets);
+	auto index = std::make_shared<int>(0);
+	auto exported = std::make_shared<bool>(false);
+
+	auto processNext = std::make_shared<std::function<void()>>();
+	*processNext = [this, presets_to_process, index, exported, path_name, export_path, processNext, onComplete]()
+	{
+		if (*index >= presets_to_process->size())
+		{
+			onComplete(*exported);
+			*processNext = nullptr;
+			return;
+		}
+
+		auto preset = (*presets_to_process)[(*index)++];
+		auto preset_file = File(path_name + preset.name + ".fac");
+
+		auto doExport = [this, preset, export_path, exported, processNext]()
+		{
+			dfx_dsp_.exportPreset(preset.path.toWideCharPointer(), preset.name.toWideCharPointer(), export_path.toWideCharPointer());
+			*exported = true;
+			(*processNext)();
+		};
+
+		if (preset_file.exists())
+		{
+			FxConfirmationMessage::showMessage(FormatString(TRANS("Preset file %s already exists in the export path, do you want to overwrite the preset file?"), preset.name),
+				FxConfirmationMessage::Style::YesNo,
+				[doExport, processNext](bool overwrite)
+				{
+					if (overwrite)
+					{
+						doExport();
+					}
+					else
+					{
+						(*processNext)();
+					}
+				});
+		}
+		else
+		{
+			doExport();
+		}
+	};
+
+	(*processNext)();
+}
+
+bool FxController::importPresets(const Array<File>& preset_files, StringArray& imported_presets, StringArray& skipped_presets)
+{
+	auto path_name = File::addTrailingSeparator(File::getSpecialLocation(File::SpecialLocationType::userApplicationDataDirectory).getFullPathName()) + L"FxSound\\Presets";
+	File path(path_name);
+	if (!path.exists())
+	{
+		path.createDirectory();
+	}
+
+	auto& model = FxModel::getModel();
+
+	for (auto preset_file : preset_files)
+	{
+		auto preset_info = dfx_dsp_.getPresetInfo(preset_file.getFullPathName().toWideCharPointer());
+		if (model.isPresetNameValid(preset_info.name.c_str()))
+		{
+			File import_file(path_name + "\\" + preset_info.name.c_str() + ".fac");
+			if (preset_file.copyFileTo(import_file))
+			{
+				imported_presets.add(preset_info.name.c_str());
+			}
+		}
+		else
+		{
+			skipped_presets.add(preset_info.name.c_str());
+		}
+	}
+
+	if (!imported_presets.isEmpty())
+	{
+		initPresets();
+
+		auto preset_name = settings_.getString("preset");
+		setPreset(preset_name);
+
+		return true;
+	}
+
+	return false;
+}
+
+void FxController::initOutputs(std::vector<SoundDevice>& sound_devices)
+{
+	dfx_enabled_ = false;
+	active_output_devices_.clear();
+
+	SoundDevice default_output;
+
+	auto device_configs_version = settings_.getInt("device_configs_version");
+	if (device_configs_version != 2)
+	{
+		DeviceConfig::initDeviceConfigs(settings_, sound_devices);
+		settings_.setInt("device_configs_version", 2);
+	}
+	else
+	{
+		auto device_configs = DeviceConfig::loadDeviceConfigs(settings_, "device_configs");
+		if (device_configs.size() == 0)
+		{
+			// First time running the app, initialize device configs with sound devices
+			DeviceConfig::initDeviceConfigs(settings_, sound_devices);
+			settings_.setInt("device_configs_version", 2);
+		}
+		else
+		{
+			// Update device configs when relaunching the app
+			DeviceConfig::updateDeviceConfigs(settings_, sound_devices);
+		}
+	}
+
+
+	for (auto sound_device : sound_devices)
+	{
+		if (sound_device.isRealDevice)
+		{
+			if (sound_device.isActive && sound_device.deviceNumChannel >= 2)
+			{
+				active_output_devices_.push_back(sound_device);
+
+				if (sound_device.isDefaultDevice || sound_device.isTargetedRealPlaybackDevice)
+				{
+					default_output = sound_device;
+				}
+			}
+		}
+		else if (sound_device.deviceFriendlyName.find(L"FxSound Audio Enhancer") != std::wstring::npos)
+		{
+			dfx_enabled_ = true;
+		}
+	}
+
+	sortByDeviceConfigPriority(active_output_devices_);
+
+	// If output is not set previously, use the system default output.
+	if (getOutputName().isEmpty() && default_output.deviceFriendlyName.size() > 0)
+	{
+		setOutputName(default_output.deviceFriendlyName.c_str());
+	}
+	else if (active_output_devices_.size() > 0)
+	{
+		bool found = false;
+		for (auto& output_device : active_output_devices_)
+		{
+			if (getOutputName() == output_device.deviceFriendlyName.c_str())
+			{
+				default_output = output_device;
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+		{
+			default_output = getPreferredOutput();
+			setOutputName(default_output.deviceFriendlyName.c_str());
+		}
+	}
+
+	FxModel::getModel().initOutputs(active_output_devices_);
+	setOutput(default_output.pwszID.c_str());
+}
+
+void FxController::updateOutputs(std::vector<SoundDevice>& sound_devices)
+{
+	auto prev_active_devices = active_output_devices_;
+
+	active_output_devices_.clear();
+
+	for (auto sound_device : sound_devices)
+	{
+		if (sound_device.isActive && sound_device.isRealDevice && sound_device.deviceNumChannel >= 2)
+		{
+			active_output_devices_.push_back(sound_device);
+		}
+	}
+
+	sortByDeviceConfigPriority(active_output_devices_);
+
+	SoundDevice preferred_device;
+
+	// New device is connected, find the preferred device if the new device has higher priority than the current output device
+	if (sound_devices.size() > device_count_)
+	{
+		auto device_configs = DeviceConfig::loadDeviceConfigs(settings_, "device_configs");
+
+		for (auto& sound_device : sound_devices)
+		{
+			if (!sound_device.isRealDevice || sound_device.deviceNumChannel < 2)
+				continue;
+
+			// Check if the device is a newly connected device
+			auto it = std::find_if(prev_active_devices.begin(), prev_active_devices.end(),
+				[&](const SoundDevice& existing) {
+					return existing.pwszID == sound_device.pwszID;
+				});
+
+			if (it == prev_active_devices.end())
+			{
+				// If the new device has higher priority, select it as output
+				if (compareOutputDevicePriority(sound_device.deviceFriendlyName.c_str(), getOutputName(), device_configs) < 0)
+				{
+					preferred_device = sound_device;
+					break;
+				}
+			}
+		}
+	}
+
+	// Output device is removed or a higher priority device is not connected.
+	// If the current output device is removed, select the preferred output device.
+	// Otherwise, keep the current output device.
+	if (preferred_device.pwszID.empty() && active_output_devices_.size() > 0)
+	{
+		bool found = false;
+		for (auto& output_device : active_output_devices_)
+		{
+			if (getOutputName() == output_device.deviceFriendlyName.c_str())
+			{
+				preferred_device = output_device;
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+		{
+			preferred_device = getPreferredOutput();
+		}
+	}
+
+	auto previous_output_name = getOutputName();
+
+	// HDMI output handling around sleep. The HDMI removal is notified before the system suspend, so
+	// the failover is held (hdmi_reconnect_pending_) until HDMI_FAILOVER_INTERVAL ticks pass:
+	//  - HDMI reconnects in time (including after sleep): it is selected again.
+	//  - Not in time: physical disconnect, fail over as per the preferred output logic.
+	const SoundDevice* lost_hdmi = nullptr;
+	// Only the HDMI that was the selected output is restored.
+	if (failover_output_name_.isNotEmpty() && failover_output_name_ == previous_output_name)
+	{
+		for (auto& output_device : active_output_devices_)
+		{
+			if (output_device.deviceFormFactor == L"HDMI" &&
+				failover_output_name_ == output_device.deviceFriendlyName.c_str())
+			{
+				lost_hdmi = &output_device;
+				break;
+			}
+		}
+	}
+
+	if (hdmi_reconnect_pending_)
+	{
+		if (hdmi_failover_counter_ >= HDMI_FAILOVER_INTERVAL)
+		{
+			clearOutputRestore();
+		}
+		else if (lost_hdmi != nullptr)
+		{
+			preferred_device = *lost_hdmi;
+			clearOutputRestore();
+		}
+	}
+	else if (previous_output_name.isNotEmpty())
+	{
+		bool previous_still_active = false;
+		for (auto& output_device : active_output_devices_)
+		{
+			if (previous_output_name == output_device.deviceFriendlyName.c_str())
+			{
+				previous_still_active = true;
+				break;
+			}
+		}
+
+		if (!previous_still_active)
+		{
+			for (auto& prev_device : prev_active_devices)
+			{
+				if (prev_device.deviceFormFactor == L"HDMI" &&
+					previous_output_name == prev_device.deviceFriendlyName.c_str())
+				{
+					failover_output_name_ = previous_output_name;
+					hdmi_failover_counter_ = 0;
+					hdmi_reconnect_pending_ = true;
+					break;
+				}
+			}
+		}
+	}
+
+	// Initialize the model to update the output devices in the UI.
+	FxModel::getModel().initOutputs(active_output_devices_);
+
+	// Waiting for the lost HDMI output to reconnect: stay muted and keep the current selection.
+	// timerCallback() fails over when the wait ends.
+	if (hdmi_reconnect_pending_)
+	{
+		if (FxModel::getModel().getPowerState())
+		{
+			audio_passthru_->mute(true);
+		}
+		return;
+	}
+
+	// Set the output to select the new output and update the UI.
+	// If the output has not changed, still output has to be set to update the UI.
+	setOutput(preferred_device.pwszID.c_str());
+}
+
+// Handled when FxSound processing is on
+void FxController::selectProcessingOutput(std::vector<SoundDevice>& sound_devices)
+{
+	// New device is added or removed, so update the output device list and select a preferred output device based on the updated device list.
+	if (sound_devices.size() != device_count_)
+	{
+		updateOutputs(sound_devices);
+		device_count_ = (uint32_t)sound_devices.size();
+
+		if (!dfx_enabled_)
+		{
+			stopTimer();
+			if (!SysInfo::isRemoteSession())
+			{
+				main_window_->removeFromDesktop();
+                auto* error_message = new FxDeviceErrorMessage();
+                error_message->enterModalState(true, ModalCallbackFunction::create([](int)
+                {
+                    JUCEApplication::getInstance()->systemRequestedQuit();
+                }), true);
+				return;
+			}
+		}
+	}
+	else
+	{
+		if (!hdmi_reconnect_pending_)
+		{
+			for (auto sound_device : sound_devices)
+			{
+				// If the selected output device is different from the output device selected in application UI, update the application UI.
+				if (sound_device.isRealDevice && sound_device.isTargetedRealPlaybackDevice && getOutputName() != sound_device.deviceFriendlyName.c_str())
+				{
+					setOutputName(sound_device.deviceFriendlyName.c_str());
+					FxModel::getModel().setSelectedOutput(sound_device);
+
+					auto device_config = DeviceConfig::getDeviceConfig(settings_, getOutputName());
+					if (device_config.preset.isNotEmpty())
+					{
+						setPreset(device_config.preset, false);
+					}
+
+					break;
+				}
+			}
+		}
+	}
+
+	// Sync after the outputs are updated, as the HDMI wait (if any) may have just ended.
+	syncPlaybackAvailability();
+}
+
+// Notify the UI when the playback device availability changes (available <-> unavailable).
+// Skipped while waiting for the HDMI output to reconnect, so no error is shown meanwhile; the
+// state is synced again after the wait ends.
+void FxController::syncPlaybackAvailability()
+{
+	if (hdmi_reconnect_pending_)
+	{
+		return;
+	}
+
+	auto available = audio_passthru_->isPlaybackDeviceAvailable();
+	if (available != playback_device_available_)
+	{
+		playback_device_available_ = available;
+		FxModel::getModel().notifyOutputError();
+	}
+}
+
+// Handled when FxSound processing is off
+void FxController::syncOutputWithSystemDefault(std::vector<SoundDevice>& sound_devices)
+{
+	active_output_devices_.clear();
+
+	for (auto sound_device : sound_devices)
+	{
+		if (sound_device.isRealDevice && sound_device.deviceNumChannel >= 2)
+		{
+			active_output_devices_.push_back(sound_device);
+		}
+	}
+
+	sortByDeviceConfigPriority(active_output_devices_);
+
+	// Update the configuration as per the change in active devices and update the output device list in UI
+	if (sound_devices.size() != device_count_)
+	{
+		FxModel::getModel().initOutputs(active_output_devices_);
+
+		device_count_ = (uint32_t)sound_devices.size();
+	}
+
+	bool default_device_found = false;
+	for (auto& output_device : active_output_devices_)
+	{
+		// Change the selected device in UI
+		if (output_device.isDefaultDevice)
+		{
+			setOutputName(output_device.deviceFriendlyName.c_str());
+			FxModel::getModel().setSelectedOutput(output_device);
+
+			auto device_config = DeviceConfig::getDeviceConfig(settings_, getOutputName());
+			if (device_config.preset.isNotEmpty())
+			{
+				setPreset(device_config.preset, false);
+			}
+
+			default_device_found = true;
+			break;
+		}
+	}
+
+	if (!default_device_found)
+	{
+		setOutput(getPreferredOutput().pwszID.c_str());
+	}
+}
+
+void FxController::sortByDeviceConfigPriority(std::vector<SoundDevice>& devices)
+{
+	auto device_configs = DeviceConfig::loadDeviceConfigs(settings_, "device_configs");
+
+	std::stable_sort(devices.begin(), devices.end(),
+		[&](const SoundDevice& a, const SoundDevice& b) {
+			return compareOutputDevicePriority(
+				String(a.deviceFriendlyName.c_str()),
+				String(b.deviceFriendlyName.c_str()),
+				device_configs) < 0;
+		});
+}
+
+void FxController::powerOn(bool on)
+{
+	if (on)
+	{
+		dfx_dsp_.powerOn(true);
+
+		if (!isTimerRunning())
+		{
+			startTimer(100);
+		}
+	}
+	else
+	{
+		dfx_dsp_.powerOn(false);
+
+		{
+			ScopedLock auto_lock(lock_);
+
+			if (hdmi_reconnect_pending_)
+			{
+				audio_passthru_->mute(false);
+				clearOutputRestore();
+			}
+		}
+
+		if (isTimerRunning())
+		{
+			stopTimer();
+		}
+
+		audio_passthru_->restoreDefaultPlaybackDevice();
+	}
+}
+
+float FxController::getEffectValue(FxEffects::EffectType effect)
+{
+	return dfx_dsp_.getEffectValue(static_cast<DfxDsp::Effect>(effect));
+}
+
+void FxController::setEffectValue(FxEffects::EffectType effect, float value)
+{
+	if (value < 0 || value > 10)
+	{
+		return;
+    }
+
+	dfx_dsp_.setEffectValue(static_cast<DfxDsp::Effect>(effect), value);
+
+	auto& model = FxModel::getModel();
+	if (!model.isPresetModified())
+	{
+		model.setPresetModified(model.getSelectedPreset(), true);
+	}
+	preset_dirty_ = true;
+}
+
+int FxController::getNumEqBands()
+{
+	return dfx_dsp_.getNumEqBands();
+}
+
+void FxController::setNumEqBands(int num_bands)
+{
+	dfx_dsp_.setNumBands(num_bands);
+	settings_.setInt("num_bands", num_bands);
+}
+
+float FxController::getVolumeLeveling()
+{
+	return dfx_dsp_.getVolumeLeveling();
+}
+
+void FxController::setVolumeLeveling(float gain_db)
+{
+	gain_db = std::round(gain_db * 2.0f) / 2.0f;
+	dfx_dsp_.setVolumeLeveling(gain_db);
+	settings_.setDouble("volume_leveling", gain_db);
+}
+
+float FxController::getBalance()
+{
+	return dfx_dsp_.getBalance();
+}
+
+void FxController::setBalance(float balance_db)
+{
+	balance_db = std::round(balance_db);
+	dfx_dsp_.setBalance(balance_db);
+	settings_.setDouble("balance", balance_db);
+}
+
+float FxController::getMasterGain()
+{
+	return dfx_dsp_.getMasterGain();
+}
+
+void FxController::setMasterGain(float gain_db)
+{
+	gain_db = std::round(gain_db);
+	dfx_dsp_.setMasterGain(gain_db);
+	settings_.setDouble("master_gain", gain_db);
+}
+
+float FxController::getFilterQ()
+{
+	return dfx_dsp_.getFilterQ();
+}
+
+void FxController::setFilterQ(float q_multiplier)
+{
+	q_multiplier = std::round(q_multiplier * 2.0f) / 2.0f;
+	dfx_dsp_.setFilterQ(q_multiplier);
+	settings_.setDouble("filter_q", q_multiplier);
+}
+
+bool FxController::isAudioProcessing()
+{
+	return audio_process_on_;
+}
+
+float FxController::getEqBandFrequency(int band_num)
+{
+	if (band_num < getNumEqBands())
+	{
+		return dfx_dsp_.getEqBandFrequency(band_num);
+	}
+	else
+	{
+		return 0;
+	}
+}
+
+void FxController::setEqBandFrequency(int band_num, float freq)
+{
+	if (band_num < getNumEqBands())
+	{
+        float min_freq, max_freq;
+        getEqBandFrequencyRange(band_num, &min_freq, &max_freq);
+		if (freq < min_freq || freq > max_freq)
+		{
+			return;
+        }
+
+		dfx_dsp_.setEqBandFrequency(band_num, freq);
+
+		auto& model = FxModel::getModel();
+		if (!model.isPresetModified())
+		{
+			model.setPresetModified(model.getSelectedPreset(), true);
+		}
+		preset_dirty_ = true;
+	}
+}
+
+void FxController::getEqBandFrequencyRange(int band_num, float* min_freq, float* max_freq)
+{
+	if (band_num < getNumEqBands())
+	{
+		dfx_dsp_.getEqBandFrequencyRange(band_num, min_freq, max_freq);
+	}
+	else
+	{
+		*min_freq = 0;
+		*max_freq = 0;
+	}
+}
+
+bool FxController::getDefaultEqBandFrequency(int band_num, float* freq)
+{
+	if (band_num < getNumEqBands())
+	{
+		return dfx_dsp_.getDefaultEqBandFrequency(band_num, freq);
+	}
+
+	return false;
+}
+
+float FxController::getEqBandBoostCut(int band_num)
+{
+	if (band_num < getNumEqBands())
+	{
+		return dfx_dsp_.getEqBandBoostCut(band_num);
+	}
+	else
+	{
+		return 0;
+	}
+}
+
+void FxController::setEqBandBoostCut(int band_num, float boost)
+{
+	if (band_num < getNumEqBands())
+	{
+		if (boost < MIN_GAIN || boost > MAX_GAIN)
+		{
+			return;
+        }
+
+		dfx_dsp_.setEqBandBoostCut(band_num, boost);
+
+		auto& model = FxModel::getModel();
+		if (!model.isPresetModified())
+		{
+			model.setPresetModified(model.getSelectedPreset(), true);
+		}
+		preset_dirty_ = true;
+	}
+}
+
+LRESULT CALLBACK FxController::eventCallback(HWND hwnd, const UINT message, const WPARAM w_param, const LPARAM l_param)
+{
+	static auto os = SystemStats::getOperatingSystemType();
+	FxController* controller = (FxController*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+
+	switch (message)
+	{
+	case WM_HOTKEY:
+	{
+		if (w_param == CMD_ON_OFF)
+		{
+			if (!SysInfo::isRemoteSession())
+			{
+				auto power_state = !FxModel::getModel().getPowerState();
+				controller->setPowerState(power_state);
+
+				String param = FxModel::getModel().getPowerState() ? TRANS(L"on") : TRANS(L"off");
+				FxModel::getModel().pushMessage(controller->FormatString(TRANS("FxSound is %s."), param));
+			}
+		}
+		if (w_param == CMD_OPEN_CLOSE)
+		{
+			if (controller->main_window_->isOnDesktop())
+			{
+				controller->hideMainWindow();
+			}
+			else
+			{
+				controller->showMainWindow();
+			}
+		}
+		if (w_param == CMD_NEXT_PRESET && FxModel::getModel().getPowerState())
+		{
+			auto preset_index = FxModel::getModel().getSelectedPreset();
+			auto preset_count = FxModel::getModel().getPresetCount();
+			if (preset_count > 1)
+			{
+				if (preset_index < preset_count - 1)
+				{
+					preset_index++;
+				}
+				else
+				{
+					preset_index = 0;
+				}
+
+				controller->setPreset(preset_index);
+			}
+		}
+		if (w_param == CMD_PREVIOUS_PRESET && FxModel::getModel().getPowerState())
+		{
+			auto preset_index = FxModel::getModel().getSelectedPreset();
+			auto preset_count = FxModel::getModel().getPresetCount();
+			if (preset_count > 1)
+			{
+				if (preset_index != 0)
+				{
+					preset_index--;
+				}
+				else
+				{
+					preset_index = preset_count - 1;
+				}
+
+				controller->setPreset(preset_index);
+			}
+		}
+		if (w_param == CMD_NEXT_OUTPUT)
+		{
+			auto output_index = 0;
+			for (auto& output_device : controller->active_output_devices_)
+			{
+				if (FxModel::getModel().getSelectedOutput().pwszID == output_device.pwszID)
+				{
+					break;
+				}
+				output_index++;
+			}
+			int count = 0;
+			while (count < controller->active_output_devices_.size())
+			{
+				count++;
+				if (output_index < controller->active_output_devices_.size() - 1)
+				{
+					output_index++;
+				}
+				else
+				{
+					output_index = 0;
+				}
+
+				if (controller->active_output_devices_[output_index].deviceNumChannel >= 2)
+				{
+					controller->setOutput(output_index);
+					break;
+				}
+			}
+		}
+	}
+	break;
+
+	case WM_POWERBROADCAST:
+	{
+		if (w_param == PBT_APMSUSPEND)
+		{
+			controller->onSystemSuspend();
+		}
+		else if (w_param == PBT_APMRESUMESUSPEND || w_param == PBT_APMRESUMEAUTOMATIC)
+		{
+			controller->onSystemResume();
+		}
+	}
+	break;
+
+	case WM_WTSSESSION_CHANGE:
+	{
+		WPARAM login_event = (os == SystemStats::OperatingSystemType::Windows7) ? WTS_CONSOLE_CONNECT : WTS_SESSION_DESKTOP_READY;
+
+		if (w_param == login_event || w_param == WTS_SESSION_UNLOCK)
+		{
+			controller->setPowerState(controller->settings_.getBool("power"));
+		}
+		else if (w_param == WTS_CONSOLE_DISCONNECT)
+		{
+			controller->powerOn(false);
+		}
+		else if (w_param == WTS_REMOTE_CONNECT)
+		{
+			controller->setPowerState(controller->settings_.getBool("power"));
+		}
+	}
+	}
+
+	return DefWindowProc(hwnd, message, w_param, l_param);
+}
+
+void FxController::timerCallback()
+{
+	if (output_changed_)
+	{
+		output_changed_ = false;
+		Thread::sleep(200);
+		return;
+	}
+
+	{
+		// No suspend followed the HDMI removal (physical disconnect), or HDMI did not return within
+		// the wait after wake: continue on the available output as per preference.
+		ScopedLock auto_lock(lock_);
+		// The timer keeps running for a few seconds after the suspend notification, before the system
+		// actually sleeps. Don't count that time; the wait starts again on resume.
+		if (!system_sleeping_ && (hdmi_reconnect_pending_ && ++hdmi_failover_counter_ >= HDMI_FAILOVER_INTERVAL))
+		{
+			clearOutputRestore();
+			auto sound_devices = audio_passthru_->getSoundDevices(true);
+			updateOutputs(sound_devices);
+
+			// The hold in updateOutputs() muted the audio; make sure it is unmuted once the wait is over
+			// and an output is available (setOutput() keeps it muted when no output is available).
+			if (FxModel::getModel().getPowerState() && !active_output_devices_.empty())
+			{
+				audio_passthru_->mute(false);
+			}
+		}
+	}
+
+	audio_passthru_->processTimer();
+	{
+		// Sample after processTimer(), once any device reinit has set the availability. This also covers
+		// the HDMI wait ending through the timer, where selectProcessingOutput() may not be called.
+		ScopedLock auto_lock(lock_);
+		syncPlaybackAvailability();
+	}
+
+	auto total_audio_process_time = dfx_dsp_.getTotalAudioProcessedTime();
+	if (audio_process_time_ != total_audio_process_time)
+	{
+		audio_process_time_ = total_audio_process_time;
+		audio_process_on_counter_++;
+		audio_process_off_counter_ = 0;
+	}
+	else
+	{
+		audio_process_off_counter_++;
+		audio_process_on_counter_ = 0;
+	}
+
+	auto power = FxModel::getModel().getPowerState();
+	if (audio_process_on_counter_ == 5 && !audio_process_on_)
+	{
+		audio_process_on_ = true;
+		system_tray_view_->setStatus(power, true);
+		main_window_->setIcon(power, true);
+		main_window_->startLogoAnimation();
+		if (view_ == ViewType::Pro)
+		{
+			main_window_->showProView();
+			main_window_->startVisualizer();
+		}
+	}
+	if (audio_process_off_counter_ == 5 && audio_process_on_)
+	{
+		audio_process_on_ = false;
+		system_tray_view_->setStatus(power, false);
+		main_window_->setIcon(power, false);
+		main_window_->stopLogoAnimation();
+		if (view_ == ViewType::Pro)
+		{
+			main_window_->showProView();
+			main_window_->pauseVisualizer();
+		}
+	}
+
+	// Auto-save modified preset once per minute if there are unsaved changes
+	static constexpr int AUTO_SAVE_INTERVAL = 600; // 600 ticks * 100ms = 60 seconds
+	if (++auto_save_counter_ >= AUTO_SAVE_INTERVAL)
+	{
+		if (preset_dirty_)
+		{
+			autoSavePreset(FxModel::getModel().getSelectedPreset());
+		}
+		auto_save_counter_ = 0;
+	}
+
+	auto current_time = Time::getCurrentTime();
+	if (auto_updates_ && current_time.getHours() == 10 && current_time.getMinutes() == 00 && current_time.getSeconds() == 0)
+	{
+		checkUpdates();
+	}
+}
+
+void FxController::onSoundDeviceChange(bool processing)
+{
+	if (session_id_ != WTSGetActiveConsoleSessionId())
+		return; // Ignore device changes on another user session
+
+	ScopedLock auto_lock(lock_);
+
+	if (isTimerRunning())
+	{
+		if (processing)
+		{
+			output_devices_ = audio_passthru_->getSoundDevices(false);
+			DeviceConfig::updateDeviceConfigs(settings_, output_devices_);
+			auto sound_devices = audio_passthru_->getSoundDevices(true);
+			selectProcessingOutput(sound_devices);
+		}
+	}
+	else
+	{
+		output_devices_ = audio_passthru_->getSoundDevices(false);
+		DeviceConfig::updateDeviceConfigs(settings_, output_devices_);
+		auto sound_devices = audio_passthru_->getSoundDevices(true);
+		syncOutputWithSystemDefault(sound_devices);
+	}
+}
+
+void FxController::onSystemSuspend()
+{
+	{
+		ScopedLock auto_lock(lock_);
+
+		hdmi_failover_counter_ = 0;
+
+		system_sleeping_ = true;
+	}
+
+	if (FxModel::getModel().getPowerState())
+	{
+		audio_passthru_->mute(true);
+	}
+}
+
+void FxController::onSystemResume()
+{
+	ScopedLock auto_lock(lock_);
+
+	hdmi_failover_counter_ = 0;
+
+	system_sleeping_ = false;
+
+	if (!hdmi_reconnect_pending_ && FxModel::getModel().getPowerState())
+	{
+		audio_passthru_->mute(false);
+	}
+}
+
+void FxController::clearOutputRestore()
+{
+	failover_output_name_ = String();
+	hdmi_failover_counter_ = 0;
+	hdmi_reconnect_pending_ = false;
+}
+
+void FxController::enableHotkeys(bool enable)
+{
+	settings_.setBool("hotkeys", enable);
+	FxModel::getModel().setHotkeySupport(enable);
+	if (enable)
+	{
+		registerHotkeys();
+	}
+	else
+	{
+		unregisterHotkeys();
+	}
+}
+
+bool FxController::getHotkey(String cmdKey, int& mod, int& vk)
+{
+	int cmd = settings_.getInt(cmdKey);
+	mod = (cmd >> 16) & 0x7;
+	vk = cmd & 0xff;
+	if ((mod == (MOD_CONTROL | MOD_ALT) || mod == (MOD_CONTROL | MOD_SHIFT)) && ((vk >= 0x30 && vk <= 0x39) || (vk >= 'A' && vk <= 'Z')))
+	{
+		return true;
+	}
+
+	mod = 0;
+	vk = 0;
+
+	return false;
+}
+
+bool FxController::setHotkey(const String& command, int new_mod, int new_vk)
+{
+	StringArray hotkey_cmds = { HK_CMD_ON_OFF, HK_CMD_OPEN_CLOSE, HK_CMD_NEXT_PRESET, HK_CMD_PREVIOUS_PRESET, HK_CMD_NEXT_OUTPUT };
+
+	for (int i = 0; i < hotkey_cmds.size(); i++)
+	{
+		if (command == hotkey_cmds[i])
+		{
+			continue;
+		}
+
+		int mod, vk;
+		if (getHotkey(hotkey_cmds[i], mod, vk))
+		{
+			if (mod == new_mod && vk == new_vk)
+			{
+				return false;
+			}
+		}
+	}
+
+	unsigned int code = (new_mod << 16) | new_vk;
+	if (!isValidHotkey(new_mod, new_vk))
+	{
+		code = 0;
+	}
+
+	int hk_id = 0;
+
+	if (command == HK_CMD_ON_OFF)
+	{
+		hk_id = CMD_ON_OFF;
+	}
+
+	if (command == HK_CMD_OPEN_CLOSE)
+	{
+		hk_id = CMD_OPEN_CLOSE;
+	}
+
+	if (command == HK_CMD_NEXT_PRESET)
+	{
+		hk_id = CMD_NEXT_PRESET;
+	}
+
+	if (command == HK_CMD_PREVIOUS_PRESET)
+	{
+		hk_id = CMD_PREVIOUS_PRESET;
+	}
+
+	if (command == HK_CMD_NEXT_OUTPUT)
+	{
+		hk_id = CMD_NEXT_OUTPUT;
+	}
+
+	if (hk_id != 0)
+	{
+		::UnregisterHotKey(message_window_.getHandle(), hk_id);
+
+		if (code == 0)
+		{
+			settings_.setInt(command, code);
+			return false;
+		}
+
+		if (::RegisterHotKey(message_window_.getHandle(), hk_id, new_mod, new_vk) != FALSE)
+		{
+			settings_.setInt(command, code);
+			return true;
+		}
+		else
+		{
+			settings_.setInt(command, 0);
+			return false;
+		}
+	}
+
+	return false;
+}
+
+bool FxController::isValidHotkey(int mod, int vk)
+{
+	if ((mod & MOD_CONTROL) == 0)
+	{
+		return false;
+	}
+
+	HKL hkl = GetKeyboardLayout(0);
+	BYTE kbd_state[256] = { 0 };
+	kbd_state[VK_CONTROL] = 0x80;
+
+	if ((mod & MOD_ALT) != 0)
+	{
+		kbd_state[VK_MENU] = 0x80;
+	}
+	if ((mod & MOD_SHIFT) != 0)
+	{
+		kbd_state[VK_SHIFT] = 0x80;
+	}
+
+	WCHAR output[3] = { 0 };
+
+	int len = ToUnicodeEx(vk, 0, kbd_state, output, 3, 0, hkl);
+	if (len > 0 && output[0] >= 0x20) // The hotkey combination generates a non-control character
+	{
+		return false;
+	}
+
+	return true;
+}
+
+bool FxController::isHelpTooltipsHidden()
+{
+	return hide_help_tooltips_;
+}
+
+void FxController::setHelpTooltipsHidden(bool status)
+{
+	hide_help_tooltips_ = status;
+	settings_.setBool("hide_help_tooltips", status);
+	main_window_->repaint();
+}
+
+bool FxController::isNotificationsHidden()
+{
+	return hide_notifications_;
+}
+
+void FxController::setNotificationsHidden(bool status)
+{
+	hide_notifications_ = status;
+	settings_.setBool("hide_notifications", status);
+}
+
+String FxController::getLanguage() const
+{
+	return language_;
+}
+
+void FxController::setLanguage(String language_code)
+{
+	if (language_code.isEmpty())
+	{
+		language_code = "en";
+	}
+
+	language_ = language_code;
+	settings_.setString("language", language_);
+
+	LocalisedStrings::setCurrentMappings(nullptr);
+
+	auto& language_info = FxLanguage::find(language_);
+	if (language_info.translation_data != nullptr && language_info.translation_data_size != 0)
+	{
+		LocalisedStrings::setCurrentMappings(new LocalisedStrings(String::createStringFromData(language_info.translation_data, language_info.translation_data_size), false));
+	}
+
+	auto* theme = dynamic_cast<FxTheme*>(&LookAndFeel::getDefaultLookAndFeel());
+	if (theme != nullptr)
+	{
+		theme->loadFont(language_);
+	}
+
+	// Other top-level windows (e.g. the Settings dialog) aren't children of
+	// main_window_, so they don't hear about a language change unless we
+	// tell them directly. Scoped to FxWindow-derived windows (dialogs) only,
+	// so transient overlays like notifications and the tray icon view -
+	// which don't show translated/language-dependent text - aren't
+	// needlessly repainted on every language switch.
+	auto& desktop = Desktop::getInstance();
+	for (int i = 0; i < desktop.getNumComponents(); i++)
+	{
+		if (auto* window = dynamic_cast<FxWindow*>(desktop.getComponent(i)))
+		{
+			window->sendLookAndFeelChange();
+		}
+	}
+}
+
+int FxController::getMaxUserPresets() const
+{
+	return max_user_presets_;
+}
+
+bool FxController::getAutoUpdates()
+{
+	return auto_updates_;
+}
+
+void FxController::setAutoUpdates(bool enable)
+{
+	auto_updates_ = enable;
+	settings_.setBool("automatic_updates", enable);
+}
+
+void FxController::checkUpdates()
+{
+	if (!isAudioProcessing())
+	{
+		auto current_time = std::time(nullptr);
+		uint32_t last_update_time = settings_.getInt("last_update_time", 0);
+
+		if ((current_time - last_update_time) > (24 * 60 * 60))
+		{
+			settings_.setInt("last_update_time", static_cast<uint32_t>(current_time));
+
+			ChildProcess child_process;
+			child_process.start("updater.exe /silent");
+		}
+	}
+}
+
+void FxController::saveWindowPosition(int x, int y)
+{
+	settings_.setInt("window_x", x);
+	settings_.setInt("window_y", y);
+}
+
+void FxController::getWindowPosition(int& x, int& y)
+{
+	x = settings_.getInt("window_x", 0);
+	y = settings_.getInt("window_y", 0);
+}
+
+void FxController::setRenderingEngine(juce::Component& component)
+{
+	if (auto* peer = component.getPeer())
+	{
+		// Engine index 0 is GDI (software), 1 is Direct2D.
+		peer->setCurrentRenderingEngine(gpu_render_ ? 1 : 0);
+	}
+}
+
+bool FxController::isGpuRenderingEnabled()
+{
+	return settings_.getBool("gpu_render");
+}
+
+void FxController::setGpuRenderingEnabled(bool enable)
+{
+	settings_.setBool("gpu_render", enable);
+}
+
+bool FxController::isGpuRenderingActive() const
+{
+	return gpu_render_;
+}
+
+bool FxController::canSupportGpuRendering()
+{
+#if JUCE_MAJOR_VERSION >= 8
+	return juce::SystemStats::getOperatingSystemType() > juce::SystemStats::Windows7;
+#else
+	return false;
+#endif
+}
+
+bool FxController::launchNewInstance()
+{
+	auto& controller = getInstance();
+
+	wchar_t module_file[MAX_PATH];
+	DWORD length = GetModuleFileNameW(NULL, module_file, MAX_PATH);
+	if (length == 0 || length >= MAX_PATH)
+	{
+		controller.logMessage("Relaunch failed: module path unavailable\n");
+		return false;
+	}
+
+	// A hidden helper waits ~3 seconds before starting the exe, because the single instance
+	// check would otherwise see this process while it is still exiting.
+	std::wstring command_line = L"cmd.exe /c \"ping -n 4 127.0.0.1 >nul & start \"\" \"";
+	command_line += module_file;
+	command_line += L"\"\"";
+
+	// CREATE_NO_WINDOW gives cmd a hidden console that ping shares. It must not be combined
+	// with DETACHED_PROCESS: Windows then ignores CREATE_NO_WINDOW, and ping, having no console
+	// to inherit, opens a visible one of its own.
+	STARTUPINFOW startup_info = { sizeof(STARTUPINFOW) };
+	startup_info.dwFlags = STARTF_USESHOWWINDOW;
+	startup_info.wShowWindow = SW_HIDE;
+	PROCESS_INFORMATION process_info = { 0 };
+	if (CreateProcessW(NULL, command_line.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup_info, &process_info))
+	{
+		CloseHandle(process_info.hThread);
+		CloseHandle(process_info.hProcess);
+		controller.logMessage("Relaunching\n");
+		return true;
+	}
+
+	controller.logMessage("Relaunch failed\n");
+	return false;
+}
+
+void FxController::restartApplication()
+{
+	autoSaveModifiedPreset();
+
+	if (launchNewInstance())
+	{
+		// Close open modal dialogs (e.g. Settings) first; their deletion is queued before the
+		// quit below, so they are gone before shutdown() tears down the windows.
+		if (auto* modal_manager = ModalComponentManager::getInstanceWithoutCreating())
+		{
+			modal_manager->cancelAllModalComponents();
+		}
+
+		MessageManager::callAsync([]()
+		{
+			JUCEApplication::getInstance()->systemRequestedQuit();
+		});
+	}
+}
+
+juce::Array<DeviceConfig> FxController::getDeviceConfigs()
+{
+	return DeviceConfig::loadDeviceConfigs(settings_, "device_configs");
+}
+
+void FxController::saveDeviceConfigs(const juce::Array<DeviceConfig>& device_configs)
+{
+	DeviceConfig::saveDeviceConfigs(settings_, "device_configs", device_configs);
+}
+
+bool FxController::isOutputDeviceConnected(const String& output_device_name)
+{
+	for (auto& output_device : active_output_devices_)
+	{
+		if (output_device_name == output_device.deviceFriendlyName.c_str())
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool FxController::isOutputDevicePresent(const String& output_device_name)
+{
+	for (auto& output_device : output_devices_)
+	{
+		if (output_device.isRealDevice && output_device_name == output_device.deviceFriendlyName.c_str())
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+SoundDevice FxController::getPreferredOutput()
+{
+	auto device_configs = DeviceConfig::loadDeviceConfigs(settings_, "device_configs");
+
+	for (auto& device_config : device_configs)
+	{
+		for (auto& device : active_output_devices_)
+		{
+			if (device_config.device_name == device.deviceFriendlyName.c_str())
+			{
+				return device;
+			}
+		}
+	}
+
+	if (active_output_devices_.size() > 0)
+	{
+		return active_output_devices_[0];
+	}
+
+	return {};
+}
+
+int FxController::compareOutputDevicePriority(const String& output_device_name1, const String& output_device_name2, const juce::Array<DeviceConfig>& device_configs)
+{
+	int priority1 = (int)device_configs.size();
+	int priority2 = (int)device_configs.size();
+	int index = 0;
+
+	for (auto& device_config : device_configs)
+	{
+		if (device_config.device_name == output_device_name1)
+			priority1 = index;
+		if (device_config.device_name == output_device_name2)
+			priority2 = index;
+
+		if (priority1 != (int)device_configs.size() && priority2 != (int)device_configs.size())
+			break;
+
+		index++;
+	}
+
+	return priority1 - priority2;
+}
+
+void FxController::refreshOutputList()
+{
+	sortByDeviceConfigPriority(active_output_devices_);
+	FxModel::getModel().initOutputs(active_output_devices_);
+	FxModel::getModel().setSelectedOutput(FxModel::getModel().getSelectedOutput());
+}
+
+const String& FxController::getOutputName()
+{
+	if (output_device_name_.isEmpty())
+	{
+		output_device_name_ = settings_.getString("output_device_name");
+	}
+
+	return output_device_name_;
+}
+
+void FxController::setOutputName(const String& output_device_name)
+{
+	output_device_name_ = output_device_name;
+	settings_.setString("output_device_name", output_device_name);
+}
+
+bool FxController::isNewOutputPrioritized()
+{
+	return settings_.getBool("prioritize_new_output", false);
+}
+
+void FxController::setNewOutputPrioritized(bool prioritize)
+{
+	settings_.setBool("prioritize_new_output", prioritize);
+}
+
+FxThemeMode FxController::getThemeMode()
+{
+	return FxTheme::getThemeMode();
+}
+
+void FxController::setThemeMode(FxThemeMode mode)
+{
+	if (mode == getThemeMode())
+	{
+		return;
+	}
+
+	FxTheme::setThemeMode(mode);
+	settings_.setInt("theme_mode", static_cast<int>(mode));
+	setLanguage(getLanguage()); // To reload font for the new theme
+	main_window_->sendLookAndFeelChange();
+
+	auto power = FxModel::getModel().getPowerState();
+	main_window_->setIcon(power, audio_process_on_);
+	system_tray_view_->setStatus(power, audio_process_on_);
+}
+
+bool FxController::isAlwaysOnTop()
+{
+	return always_on_top_;
+}
+
+void FxController::setAlwaysOnTop(bool always_on_top)
+{
+	always_on_top_ = always_on_top;
+	settings_.setBool("always_on_top", always_on_top);
+	main_window_->setAlwaysOnTop(always_on_top);
+}
+
+bool FxController::isLaunchOnStartup()
+{
+	HKEY hkey;
+	RegOpenKeyEx(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &hkey);
+	DWORD type;
+	DWORD size = 0;
+	RegQueryValueEx(hkey, L"FxSound", NULL, &type, NULL, &size);
+	RegCloseKey(hkey);
+
+	return size > 0;
+}
+
+void FxController::setLaunchOnStartup(bool launch_on_startup)
+{
+	wchar_t szPath[MAX_PATH];
+	GetModuleFileName(NULL, szPath, MAX_PATH);
+	HKEY hkey;
+	RegOpenKeyEx(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hkey);
+
+	if (launch_on_startup)
+	{
+		RegSetValueEx(hkey, L"FxSound", 0, REG_SZ, (BYTE*)szPath, sizeof(szPath));
+	}
+	else
+	{
+		RegDeleteValue(hkey, L"FxSound");
+	}
+
+	RegCloseKey(hkey);
+}
+
+void FxController::registerHotkeys()
+{
+	if (!hotkeys_registered_)
+	{
+		int mod;
+		int vk;
+
+		if (getHotkey(HK_CMD_ON_OFF, mod, vk))
+		{
+			if (isValidHotkey(mod, vk))
+			{
+				::RegisterHotKey(message_window_.getHandle(), CMD_ON_OFF, mod, vk);
+			}
+		}
+
+		if (getHotkey(HK_CMD_OPEN_CLOSE, mod, vk))
+		{
+			if (isValidHotkey(mod, vk))
+			{
+				::RegisterHotKey(message_window_.getHandle(), CMD_OPEN_CLOSE, mod, vk);
+			}
+
+		}
+
+		if (getHotkey(HK_CMD_NEXT_PRESET, mod, vk))
+		{
+			if (isValidHotkey(mod, vk))
+			{
+				::RegisterHotKey(message_window_.getHandle(), CMD_NEXT_PRESET, mod, vk);
+			}
+
+		}
+
+		if (getHotkey(HK_CMD_PREVIOUS_PRESET, mod, vk))
+		{
+			if (isValidHotkey(mod, vk))
+			{
+				::RegisterHotKey(message_window_.getHandle(), CMD_PREVIOUS_PRESET, mod, vk);
+			}
+
+		}
+
+		if (getHotkey(HK_CMD_NEXT_OUTPUT, mod, vk))
+		{
+			if (isValidHotkey(mod, vk))
+			{
+				::RegisterHotKey(message_window_.getHandle(), CMD_NEXT_OUTPUT, mod, vk);
+			}
+		}
+
+		hotkeys_registered_ = true;
+	}
+}
+
+void FxController::unregisterHotkeys()
+{
+	if (hotkeys_registered_)
+	{
+		::UnregisterHotKey(message_window_.getHandle(), CMD_ON_OFF);
+		::UnregisterHotKey(message_window_.getHandle(), CMD_OPEN_CLOSE);
+		::UnregisterHotKey(message_window_.getHandle(), CMD_NEXT_PRESET);
+		::UnregisterHotKey(message_window_.getHandle(), CMD_PREVIOUS_PRESET);
+		::UnregisterHotKey(message_window_.getHandle(), CMD_NEXT_OUTPUT);
+		hotkeys_registered_ = false;
+	}
+}
+
+void FxController::getSpectrumBandValues(Array<float>& band_values)
+{
+	float values[NUM_SPECTRUM_BANDS] = { 0 };
+
+	dfx_dsp_.getSpectrumBandValues(values, NUM_SPECTRUM_BANDS);
+
+	band_values.clearQuick();
+	for (auto i = 0; i < NUM_SPECTRUM_BANDS; i++)
+	{
+		if (audio_process_on_)
+		{
+			band_values.set(i, values[i]);
+		}
+		else
+		{
+			band_values.set(i, 0.01f);
+		}
+	}
+}
+
+String FxController::FormatString(const String& format, const String& arg)
+{
+	wchar_t buffer[1024];
+
+	swprintf_s(buffer, format.toWideCharPointer(), arg.toWideCharPointer());
+
+	return String(buffer);
+}
+

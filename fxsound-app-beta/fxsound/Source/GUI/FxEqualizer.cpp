@@ -324,21 +324,12 @@ void FxEqualizer::resized()
     auto& theme = dynamic_cast<FxTheme&>(getLookAndFeel());
     for (auto i = 0; i < labels_.size(); i++)
     {
-        center_frequencies_[i]->setVisible(show_center_frequencies);
-        if (show_center_frequencies)
-        {
-            labels_[i]->setFont(theme.getNormalFont().withHeight(LABEL_HEIGHT));
-            band_boosts_[i]->setBounds(x + (width - FxTheme::SLIDER_THUMB_RADIUS * 4) / 2, Y_MARGIN, FxTheme::SLIDER_THUMB_RADIUS * 4, SLIDER_HEIGHT);
-            labels_[i]->setBounds(x, band_boosts_[i]->getBottom() + 6, width, LABEL_HEIGHT);
-            center_frequencies_[i]->setBounds(x + (width - rotary_width) / 2, labels_[i]->getBottom() + 4, rotary_width, rotary_width);
-        }
-        else
-        {
-            float fSize = (labels_.size() >= 20) ? 8.5f : 9.5f;
-            labels_[i]->setFont(Font(FontOptions("Segoe UI", fSize, Font::plain)));
-            band_boosts_[i]->setBounds(x + (width - FxTheme::SLIDER_THUMB_RADIUS * 4) / 2, Y_MARGIN, FxTheme::SLIDER_THUMB_RADIUS * 4, SLIDER_HEIGHT + ROTARY_SLIDER_HEIGHT);
-            labels_[i]->setBounds(x - 1, band_boosts_[i]->getBottom() + 6, width + 2, LABEL_HEIGHT * 2);
-        }
+        center_frequencies_[i]->setVisible(false);
+        band_boosts_[i]->setVisible(false);
+        float fSize = (labels_.size() >= 20) ? 8.5f : 9.5f;
+        labels_[i]->setFont(Font(FontOptions("Segoe UI", fSize, Font::plain)));
+        band_boosts_[i]->setBounds(x, 12, width, juce::jmax(32, bounds.getHeight() - 36));
+        labels_[i]->setBounds(x - 2, bounds.getHeight() - 22, width + 4, 18);
         x += width;
     }
 }
@@ -446,9 +437,9 @@ void FxEqualizer::paint(Graphics& g)
         const float rightX = static_cast<float>(band_boosts_.back()->getX() + band_boosts_.back()->getWidth() / 2);
         const float topY = static_cast<float>(band_boosts_[0]->getY() + 8);
         const float botY = static_cast<float>(band_boosts_[0]->getBottom() - 8);
-        const float baseY = topY + (botY - topY) * 0.78f;
-        const float maxUp = baseY - topY;
-        const float barW = static_cast<float>(juce::jlimit(4, 14, ((bounds.getWidth() - X_MARGIN * 2) / nBands) / 2));
+        const float baseY = topY + (botY - topY) * 0.62f;
+        const float maxUp = juce::jmax(18.0f, baseY - topY);
+        const float barW = static_cast<float>(juce::jlimit(10, 18, ((bounds.getWidth() - X_MARGIN * 2) / nBands) / 2 + 3));
 
         // Ambient rainbow backdrop glow
         if (enabled)
@@ -469,8 +460,8 @@ void FxEqualizer::paint(Graphics& g)
             const float cx = static_cast<float>(band_boosts_[i]->getX() + band_boosts_[i]->getWidth() / 2);
             const float lvl = enabled ? led_levels_[i] : 0.0f;
             const float pk  = enabled ? led_peaks_[i] : 0.0f;
-            const float colH = juce::jmax(4.0f, (0.04f + lvl * 0.96f) * maxUp);
-            const float by = baseY - colH;
+            const float colH = 8.0f;
+            const float by = baseY - colH * 0.5f;
             const juce::Colour col = enabled ? rainbowAt(u) : juce::Colour(0xff3e404a);
 
             juce::ColourGradient bg(col.withAlpha(lvl > 0.02f ? 0.44f : 0.22f), cx - barW * 0.5f, by,
@@ -536,6 +527,7 @@ void FxEqualizer::paint(Graphics& g)
         g.strokePath(waveMain, juce::PathStrokeType(1.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
+    return; // Compact mode: chi giu song pho cau vong 31 dai, an duong EQ do
     // 3. EQ Curve & Soft Fill floating cleanly ON TOP of the LED bars
     Path path;
     Colour line_colour = Colour(FXCOLOR(SliderTrack)).withAlpha(1.0f);
